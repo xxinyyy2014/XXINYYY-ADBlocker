@@ -131,6 +131,7 @@ class AdBlockEngine {
         this.coreFile = new File(files, "mihomo.bin");
         this.prefs = this.context.getSharedPreferences("adblock", Context.MODE_PRIVATE);
         this.stats = new StatsStore(this.context);
+        this.stats.setLogsEnabled(isStoreLogs());
         this.logOffset = prefs.getLong("log_offset", 0L);
         this.lastCollected = prefs.getLong("last_collected", 0L);
         rules.add(newRule("awa", "AWAvenue", "awa.yaml"));
@@ -358,6 +359,15 @@ class AdBlockEngine {
 
     boolean isKeepAlive() {
         return prefs.getBoolean("keep_alive", false);
+    }
+
+    boolean isStoreLogs() {
+        return prefs.getBoolean("store_logs", true);
+    }
+
+    void setStoreLogs(boolean enabled) {
+        prefs.edit().putBoolean("store_logs", enabled).apply();
+        stats.setLogsEnabled(enabled);
     }
 
     void setKeepAlive(boolean enabled) {
@@ -1214,6 +1224,7 @@ class AdBlockEngine {
             root.put("autoUpdate", isAutoUpdateEnabled());
             root.put("hideRecents", isHideRecents());
             root.put("keepAlive", isKeepAlive());
+            root.put("storeLogs", isStoreLogs());
             root.put("batteryUnrestricted", isBatteryUnrestricted());
             root.put("mode", mode());
             root.put("rootAvailable", rootAvailable);

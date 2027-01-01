@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-1.5.4-blue)
+![Version](https://img.shields.io/badge/Version-1.5.5-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -13,11 +13,6 @@
 - **Root 模式**：使用 KernelSU（或其它提供 `su` 的 Root 环境）+ mihomo Root TUN。
 
 应用只做广告域名连接拦截，**不进行 HTTPS 解密 / 中间人抓包**，也不需要无障碍服务或悬浮窗。
-
-<p align="center">
-  <img src="docs/screenshots/home.jpg" alt="首页" width="280">
-  <img src="docs/screenshots/modes.jpg" alt="选择拦截方式" width="280">
-</p>
 
 ## 功能
 
@@ -33,6 +28,8 @@
 - 检测到其它 VPN 时自动停止拦截，避免两个 VPN 互相抢流量。
 - Root 模式在系统默认网络接口发生变化时自动重启核心（例如 Wi-Fi 切到移动数据）。
 - 首次选择隧道模式时清理旧版本遗留的 Root 核心进程，避免未选模式时卡在“请先关闭拦截”。
+- 主题色同时作用于页面背景、卡片和系统栏，而不只是按钮。
+- 设置内提供“关于”页面：应用信息、更新检查、GitHub 源码与许可入口，以及日志存储开关。
 
 ## 两种模式
 
@@ -62,6 +59,8 @@
 3. 回到首页打开“拦截开关”。
 
 升级时保留数据即可覆盖安装；正式版与本地自行构建的 APK 签名不同，不能直接互相覆盖更新。
+
+“关于 → 直接更新”指向最新 Release 中固定文件名的 `XXINYYY-ADBlocker.apk`。发布新版本时请同时上传这个固定文件名，保证旧版本内的入口可用。
 
 ## 使用与限制
 
@@ -136,10 +135,15 @@ vpnhelper/            Go 编写、通过 SCM_RIGHTS 接收 TUN fd 的助手
 third_party/mihomo/   mihomo v1.19.36 源码（GPL-3.0）
 scripts/build-deps.sh 从源码构建内核和助手
 build.sh              组装、签名 APK
-docs/screenshots/     README 截图
 ```
 
 ## 更新记录
+
+### 1.5.5
+
+- 修复主题色只改变按钮、不改变背景的问题；背景、卡片和系统栏现在跟随主题色。
+- 设置页新增“关于”入口；包含版本与更新检查、查看源代码、开放源代码许可、获取更新、直接更新和日志存储开关。
+- “直接更新”会从 GitHub 最新 Release 下载固定文件名的 APK。
 
 ### 1.5.4
 

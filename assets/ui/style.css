@@ -589,3 +589,126 @@ main::-webkit-scrollbar { display: none; }
 .intro-card p:last-child { margin-bottom: 0; }
 
 .btn.armed { background: #ff3b30 !important; color: #ffffff !important; }
+
+/* ---------- settings: about entry ---------- */
+.settings-about {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border: 0;
+  color: var(--on-surface);
+  text-align: left;
+  cursor: pointer;
+}
+.settings-about:active { background: var(--surface-container-high); }
+.settings-about-icon {
+  width: 40px; height: 40px; flex: 0 0 40px;
+  display: grid; place-items: center;
+  color: var(--primary);
+  background: var(--primary-container);
+  border-radius: 14px;
+}
+.settings-about-icon svg { width: 22px; height: 22px; }
+.settings-about-text { flex: 1; min-width: 0; }
+.settings-about-text b { display: block; font-size: 15px; font-weight: 650; }
+.settings-about-text small { display: block; margin-top: 3px; color: var(--on-surface-variant); font-size: 11px; }
+.settings-about-chevron { width: 20px; height: 20px; flex: 0 0 20px; color: var(--on-surface-variant); opacity: .7; }
+
+/* ---------- about page ---------- */
+.about-page {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  overflow-y: auto;
+  color: var(--on-surface);
+  padding: 16px 18px 40px;
+  background:
+    radial-gradient(700px 300px at 105% -5%, var(--accent-glow), transparent 70%),
+    linear-gradient(180deg, var(--bg) 0%, var(--bg2) 100%);
+}
+.about-page::-webkit-scrollbar { display: none; }
+.about-page { scrollbar-width: none; }
+.about-inner { width: min(100%, 720px); margin: 0 auto; }
+.about-back {
+  width: 46px; height: 46px;
+  display: grid; place-items: center;
+  border: 0; border-radius: 50%;
+  color: var(--on-surface);
+  background: var(--surface-container-high);
+  cursor: pointer;
+}
+.about-back:active { background: var(--surface-container-highest); }
+.about-back svg { width: 24px; height: 24px; }
+.about-title {
+  margin: 16px 2px 18px;
+  font-size: 34px;
+  font-weight: 680;
+  letter-spacing: -.045em;
+}
+.about-hero {
+  margin-bottom: 20px;
+  padding: 26px 20px 24px;
+  text-align: center;
+  border: 1px solid var(--hero-border);
+  border-radius: 30px;
+  background:
+    radial-gradient(360px 190px at 88% -10%, var(--hero-glow), transparent 75%),
+    linear-gradient(150deg, var(--surface-container-highest) 0%, var(--surface-container-high) 100%);
+}
+.about-logo {
+  width: 90px; height: 90px;
+  margin: 0 auto 14px;
+  color: var(--primary);
+  border-radius: 24px;
+  overflow: hidden;
+}
+.about-logo svg { display: block; width: 100%; height: 100%; }
+.about-app-name { font-size: 22px; font-weight: 680; letter-spacing: -.025em; }
+.about-app-version { margin-top: 6px; color: var(--on-surface-variant); font-size: 13px; }
+.about-update { margin-top: 10px; color: var(--on-surface-variant); font-size: 13px; }
+.about-update.available { color: var(--primary); font-weight: 650; }
+.about-update.error { color: var(--error); }
+.about-section {
+  margin: 22px 8px 10px;
+  color: var(--on-surface-variant);
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: .01em;
+}
+.about-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 8px;
+  padding: 16px;
+  border: 0;
+  border-radius: 20px;
+  color: var(--on-surface);
+  background: var(--surface-container);
+  text-align: left;
+  cursor: pointer;
+}
+.about-item:not(.about-item-static):active { background: var(--surface-container-high); }
+.about-item-static { cursor: default; }
+.about-icon {
+  width: 28px; height: 28px; flex: 0 0 28px;
+  display: grid; place-items: center;
+  color: var(--on-surface-variant);
+}
+.about-icon svg { width: 25px; height: 25px; }
+.about-glyph { font-size: 24px; font-weight: 700; line-height: 1; }
+.about-item-text { flex: 1; min-width: 0; }
+.about-item-text b { display: block; font-size: 15px; font-weight: 620; }
+.about-item-text small { display: block; margin-top: 3px; color: var(--on-surface-variant); font-size: 12px; line-height: 1.45; }
+.about-chevron { width: 20px; height: 20px; flex: 0 0 20px; color: var(--on-surface-variant); opacity: .65; }
+:root[data-amoled="true"] .about-page { background: #000000; }
+
+@media (max-width: 380px) {
+  .about-page { padding-left: 13px; padding-right: 13px; }
+  .about-title { font-size: 30px; }
+  .about-hero { padding-left: 14px; padding-right: 14px; }
+  .about-item { gap: 10px; padding: 14px; }
+  .about-item-text b { font-size: 14px; }
+}

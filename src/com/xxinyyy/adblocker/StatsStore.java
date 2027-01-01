@@ -38,10 +38,15 @@ class StatsStore {
     private final SimpleDateFormat timeFormat = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA);
     private final SimpleDateFormat fullFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
     private long lastPrune;
+    private volatile boolean logsEnabled = true;
 
     StatsStore(Context context) {
         helper = new Helper(context.getApplicationContext());
         try { maybePrune(helper.getWritableDatabase()); } catch (Throwable ignored) {}
+    }
+
+    void setLogsEnabled(boolean enabled) {
+        logsEnabled = enabled;
     }
 
     private static class Helper extends SQLiteOpenHelper {
@@ -66,6 +71,7 @@ class StatsStore {
 
     synchronized void addEvents(List<Event> events) {
         if (events == null || events.isEmpty()) return;
+        boolean saveLogs = logsEnabled;
         SQLiteDatabase db = helper.getWritableDatabase();
         db.beginTransaction();
         try {
@@ -75,14 +81,16 @@ class StatsStore {
                 v.put("domain", e.domain);
                 v.put("rule", e.rule);
                 db.insert("events", null, v);
-                ContentValues l = new ContentValues();
-                l.put("ts", e.ts);
-                l.put("kind", "block");
-                l.put("title", e.domain);
-                l.put("detail", e.rule);
-                l.put("url", "");
-                l.put("result", "拒绝");
-                db.insert("logs", null, l);
+                if (saveLogs) {
+                    ContentValues l = new ContentValues();
+                    l.put("ts", e.ts);
+                    l.put("kind", "block");
+                    l.put("title", e.domain);
+                    l.put("detail", e.rule);
+                    l.put("url", "");
+                    l.put("result", "拒绝");
+                    db.insert("logs", null, l);
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -92,6 +100,7 @@ class StatsStore {
     }
 
     synchronized void addLog(String kind, String title, String detail, String url, String result) {
+        if (!logsEnabled) return;
         SQLiteDatabase db = helper.getWritableDatabase();
         ContentValues l = new ContentValues();
         l.put("ts", System.currentTimeMillis());

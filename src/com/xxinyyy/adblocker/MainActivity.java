@@ -19,8 +19,16 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.ValueCallback;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.List;
 
 public class MainActivity extends Activity {
@@ -81,6 +89,40 @@ public class MainActivity extends Activity {
     @Override protected void onStop() {
         super.onStop();
         applyRecentsPreference();
+    }
+
+    @Override public void onBackPressed() {
+        if (webView == null) {
+            finish();
+            return;
+        }
+        webView.evaluateJavascript("window.dshHandleBack ? window.dshHandleBack() : false",
+                new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) {
+                        if (!"true".equals(value)) finish();
+                    }
+                });
+    }
+
+    private String currentVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static int compareVersions(String left, String right) {
+        String[] a = String.valueOf(left == null ? "" : left).replaceFirst("^[vV]", "").split("[^0-9]+");
+        String[] b = String.valueOf(right == null ? "" : right).replaceFirst("^[vV]", "").split("[^0-9]+");
+        int n = Math.max(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            int x = 0, y = 0;
+            try { x = i < a.length && !a[i].isEmpty() ? Integer.parseInt(a[i]) : 0; } catch (Throwable ignored) {}
+            try { y = i < b.length && !b[i].isEmpty() ? Integer.parseInt(b[i]) : 0; } catch (Throwable ignored) {}
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
     }
 
     private void applyRecentsPreference() {
@@ -308,6 +350,97 @@ public class MainActivity extends Activity {
                 @Override public void run() { openBatteryUnrestrictedSettings(); }
             });
             return "{}";
+        }
+        @JavascriptInterface public String setStoreLogs(boolean enabled) {
+            engine.setStoreLogs(enabled);
+            return "{}";
+        }
+        @JavascriptInterface public void openUrl(final String url) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Uri uri = Uri.parse(url == null ? "" : url);
+                        if (!"https".equals(uri.getScheme()) || !"github.com".equals(uri.getHost())) {
+                            Toast.makeText(MainActivity.this, "不支持的链接", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    } catch (Throwable ignored) {
+                        Toast.makeText(MainActivity.this, "无法打开浏览器", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+        @JavascriptInterface public void checkAppUpdate() {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    final String current = currentVersionName();
+                    JSONObject result = new JSONObject();
+                    try {
+                        result.put("current", current);
+                        HttpURLConnection c = null;
+                        try {
+                            c = (HttpURLConnection) new URL(
+                                    "https://api.github.com/repos/xxinyyy2014/XXINYYY-ADBlocker/releases/latest").openConnection();
+                            c.setConnectTimeout(8000);
+                            c.setReadTimeout(8000);
+                            c.setRequestProperty("Accept", "application/vnd.github+json");
+                            c.setRequestProperty("User-Agent", "XXINYYY-ADBlocker/" + current);
+                            int code = c.getResponseCode();
+                            if (code != 200) throw new Exception("HTTP " + code);
+                            StringBuilder body = new StringBuilder();
+                            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                                String line;
+                                while ((line = br.readLine()) != null) body.append(line).append('\n');
+                            }
+                            JSONObject release = new JSONObject(body.toString());
+                            String tag = release.optString("tag_name", "");
+                            String latest = tag.replaceFirst("^[vV]", "");
+                            String releaseUrl = release.optString("html_url", "");
+                            String apkUrl = "";
+                            JSONArray assets = release.optJSONArray("assets");
+                            if (assets != null) {
+                                for (int i = 0; i < assets.length(); i++) {
+                                    JSONObject asset = assets.optJSONObject(i);
+                                    if (asset == null) continue;
+                                    String name = asset.optString("name", "");
+                                    if ("XXINYYY-ADBlocker.apk".equals(name)) {
+                                        apkUrl = asset.optString("browser_download_url", "");
+                                        break;
+                                    }
+                                    if (apkUrl.isEmpty() && name.endsWith(".apk")) {
+                                        apkUrl = asset.optString("browser_download_url", "");
+                                    }
+                                }
+                            }
+                            result.put("latest", latest);
+                            result.put("releaseUrl", releaseUrl);
+                            result.put("apkUrl", apkUrl);
+                            result.put("available", !latest.isEmpty() && compareVersions(latest, current) > 0);
+                            result.put("error", "");
+                        } finally {
+                            if (c != null) c.disconnect();
+                        }
+                    } catch (Throwable t) {
+                        try {
+                            result.put("current", current);
+                            result.put("latest", "");
+                            result.put("available", false);
+                            result.put("error", "检查更新失败");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    final String payload = result.toString();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (webView == null) return;
+                            webView.evaluateJavascript(
+                                    "window.dshUpdateResult && window.dshUpdateResult(" + JSONObject.quote(payload) + ");",
+                                    null);
+                        }
+                    });
+                }
+            }).start();
         }
         @JavascriptInterface public void setSystemBars(final String bg, final String nav, final boolean lightIcons) {
             runOnUiThread(new Runnable() {

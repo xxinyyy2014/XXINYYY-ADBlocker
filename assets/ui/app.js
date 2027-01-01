@@ -21,6 +21,21 @@
   var lastHistoryTotal = -1;
   var modeModalOpen = false;
   var rootRecheckPending = false;
+  var aboutOpen = false;
+  var appUpdate = {
+    checking: false,
+    checked: false,
+    available: false,
+    current: '',
+    latest: '',
+    releaseUrl: '',
+    apkUrl: '',
+    error: ''
+  };
+  var REPO_URL = 'https://github.com/xxinyyy2014/XXINYYY-ADBlocker';
+  var RELEASES_URL = REPO_URL + '/releases/latest';
+  var NOTICE_URL = REPO_URL + '/blob/main/NOTICE.md';
+  var DIRECT_APK_URL = RELEASES_URL + '/download/XXINYYY-ADBlocker.apk';
 
   var ACCENTS = [
     { id: 'green', name: '薄荷', hex: '#7BE0A4' },
@@ -125,6 +140,8 @@
     var accent = accentHex(t);
     var primary, onPrimary, primaryContainer, onPrimaryContainer, secondaryContainer, onSecondaryContainer;
     var heroStart, heroMid, heroEnd, heroGlow, heroBorder, accentGlow, primaryGlow, chartEnd, divider;
+    var bg, bg2, surface, surfaceContainer, surfaceContainerHigh, surfaceContainerHighest;
+    var outline, outlineVariant;
 
     if (dark) {
       primary = accent;
@@ -160,6 +177,38 @@
       divider = 'rgba(0,0,0,.08)';
     }
 
+    if (amoled) {
+      bg = '#000000';
+      bg2 = '#000000';
+      surface = '#000000';
+      surfaceContainer = '#000000';
+      surfaceContainerHigh = '#0b0b0b';
+      surfaceContainerHighest = '#161616';
+      outline = '#68726a';
+      outlineVariant = '#262626';
+      heroEnd = '#000000';
+    } else if (dark) {
+      bg = mixHex('#0e1512', accent, 0.14);
+      bg2 = mixHex('#0c1310', accent, 0.10);
+      surface = mixHex('#101713', accent, 0.16);
+      surfaceContainer = mixHex('#151e19', accent, 0.18);
+      surfaceContainerHigh = mixHex('#1b2721', accent, 0.22);
+      surfaceContainerHighest = mixHex('#22312a', accent, 0.26);
+      outline = mixHex('#85958a', accent, 0.20);
+      outlineVariant = mixHex('#3c4b42', accent, 0.22);
+      heroEnd = bg2;
+    } else {
+      bg = mixHex('#f5faf6', accent, 0.13);
+      bg2 = mixHex('#eef5ef', accent, 0.18);
+      surface = mixHex('#ffffff', accent, 0.04);
+      surfaceContainer = mixHex('#ffffff', accent, 0.07);
+      surfaceContainerHigh = mixHex('#eaf2ec', accent, 0.22);
+      surfaceContainerHighest = mixHex('#dfe9e1', accent, 0.28);
+      outline = mixHex('#7a857d', accent, 0.15);
+      outlineVariant = mixHex('#d5ddd6', accent, 0.25);
+      heroEnd = surface;
+    }
+
     root.style.setProperty('--primary', primary);
     root.style.setProperty('--on-primary', onPrimary);
     root.style.setProperty('--primary-container', primaryContainer);
@@ -168,6 +217,14 @@
     root.style.setProperty('--on-secondary-container', onSecondaryContainer);
     root.style.setProperty('--accent-glow', accentGlow);
     root.style.setProperty('--primary-glow', primaryGlow);
+    root.style.setProperty('--bg', bg);
+    root.style.setProperty('--bg2', bg2);
+    root.style.setProperty('--surface', surface);
+    root.style.setProperty('--surface-container', surfaceContainer);
+    root.style.setProperty('--surface-container-high', surfaceContainerHigh);
+    root.style.setProperty('--surface-container-highest', surfaceContainerHighest);
+    root.style.setProperty('--outline', outline);
+    root.style.setProperty('--outline-variant', outlineVariant);
     root.style.setProperty('--hero-start', heroStart);
     root.style.setProperty('--hero-mid', heroMid);
     root.style.setProperty('--hero-end', heroEnd);
@@ -180,8 +237,7 @@
     root.style.setProperty('--heat-3', rgbaOf(accent, 0.58));
     root.style.setProperty('--heat-4', accent);
 
-    var bg = amoled ? '#000000' : (dark ? '#0e1512' : '#f5faf6');
-    var nav = amoled ? '#000000' : (dark ? '#151e19' : '#ffffff');
+    var nav = surfaceContainer;
     var key = bg + '|' + nav + '|' + (dark ? '0' : '1');
     if (key !== lastBarsKey && bridge && typeof bridge.setSystemBars === 'function') {
       lastBarsKey = key;
@@ -591,6 +647,7 @@
     $('totalRuleCount').textContent = fmt(sumRuleCount());
     renderLogEntries($('ruleLogList'), state.ruleLogs || []);
     renderSettings();
+    if (aboutOpen) renderAbout();
     renderModeModal();
     var autoSwitch = $('autoUpdateSwitch');
     if (autoSwitch) {
@@ -727,6 +784,96 @@
     poll();
   }
 
+  function renderAbout() {
+    if (!state) return;
+    $('aboutVersion').textContent = '版本 ' + (state.version || '—');
+    var status = $('aboutUpdateStatus');
+    status.className = 'about-update';
+    if (appUpdate.checking) {
+      status.textContent = '正在检查更新…';
+    } else if (appUpdate.error) {
+      status.textContent = appUpdate.error;
+      status.classList.add('error');
+    } else if (appUpdate.available && appUpdate.latest) {
+      status.textContent = '有可用更新：v' + appUpdate.latest;
+      status.classList.add('available');
+    } else if (appUpdate.checked) {
+      status.textContent = '已是最新版本';
+    } else {
+      status.textContent = '正在检查更新…';
+    }
+    var sw = $('storeLogsSwitch');
+    if (sw) {
+      sw.classList.toggle('on', !!state.storeLogs);
+      sw.setAttribute('aria-checked', state.storeLogs ? 'true' : 'false');
+    }
+  }
+
+  function checkAppUpdate() {
+    if (!state || appUpdate.checking) return;
+    appUpdate.checking = true;
+    appUpdate.checked = false;
+    appUpdate.error = '';
+    appUpdate.available = false;
+    renderAbout();
+    try {
+      if (!bridge || typeof bridge.checkAppUpdate !== 'function') throw new Error('unavailable');
+      bridge.checkAppUpdate();
+    } catch (e) {
+      appUpdate.checking = false;
+      appUpdate.checked = true;
+      appUpdate.error = '检查更新不可用';
+      renderAbout();
+    }
+  }
+
+  function openAbout() {
+    aboutOpen = true;
+    $('aboutPage').hidden = false;
+    $('aboutPage').scrollTop = 0;
+    renderAbout();
+    checkAppUpdate();
+  }
+
+  function closeAbout() {
+    aboutOpen = false;
+    $('aboutPage').hidden = true;
+  }
+
+  function toggleStoreLogs() {
+    if (!state) return;
+    state.storeLogs = !state.storeLogs;
+    renderAbout();
+    try { bridge.setStoreLogs(!!state.storeLogs); } catch (e) {}
+    poll();
+  }
+
+  window.dshUpdateResult = function (raw) {
+    var info;
+    try {
+      info = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch (e) {
+      info = null;
+    }
+    appUpdate.checking = false;
+    appUpdate.checked = true;
+    appUpdate.error = info && info.error ? String(info.error) : '';
+    appUpdate.available = !!(info && info.available);
+    appUpdate.current = info && info.current ? String(info.current) : '';
+    appUpdate.latest = info && info.latest ? String(info.latest) : '';
+    appUpdate.releaseUrl = info && info.releaseUrl ? String(info.releaseUrl) : '';
+    appUpdate.apkUrl = info && info.apkUrl ? String(info.apkUrl) : '';
+    renderAbout();
+  };
+
+  window.dshHandleBack = function () {
+    if (aboutOpen) {
+      closeAbout();
+      return true;
+    }
+    return false;
+  };
+
   function toggleAutoUpdate() {
     if (!state) return;
     state.autoUpdate = !state.autoUpdate;
@@ -831,6 +978,21 @@
       modeModalOpen = true;
       renderModeModal();
     });
+    $('openAbout').addEventListener('click', openAbout);
+    $('aboutBack').addEventListener('click', closeAbout);
+    $('aboutSource').addEventListener('click', function () {
+      try { bridge.openUrl(REPO_URL); } catch (e) {}
+    });
+    $('aboutLicense').addEventListener('click', function () {
+      try { bridge.openUrl(NOTICE_URL); } catch (e) {}
+    });
+    $('aboutUpdates').addEventListener('click', function () {
+      try { bridge.openUrl(RELEASES_URL); } catch (e) {}
+    });
+    $('aboutDirectUpdate').addEventListener('click', function () {
+      try { bridge.openUrl(DIRECT_APK_URL); } catch (e) {}
+    });
+    $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
     applyTab();
     poll();
     setInterval(poll, 1000);
