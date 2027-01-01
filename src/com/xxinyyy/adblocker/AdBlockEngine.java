@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.security.SecureRandom;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,7 +47,11 @@ class AdBlockEngine {
     static final String RUNTIME = "/data/adb/dsh_adblock";
     private static final String BIN = RUNTIME + "/bin/mihomo";
     private static final String PID_FILE = RUNTIME + "/run/core.pid";
-    private static final String SECRET = "dsh-adblock-2027";
+    // Pre-1.5.6 builds used a hardcoded controller secret. It is kept only
+    // so a legacy core left running by an old version can still be stopped;
+    // new configs always use a per-install random secret (controllerSecret()).
+    private static final String LEGACY_SECRET = "dsh-adblock-2027";
+    private static final Pattern IFACE_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]{1,32}$");
     private static final String CONTROLLER = "http://127.0.0.1:19090/version";
     private static final String ASSET_BINARY = "mihomo.bin";
     private static final int AUTO_UPDATE_JOB_ID = 420001;
@@ -110,8 +115,18 @@ class AdBlockEngine {
     private volatile boolean vpnStopQueued;
     private volatile boolean ifaceRestartQueued;
     private volatile String rootIface = "";
+    private volatile boolean wasRunning;
+    private volatile boolean rootRecoveryQueued;
+    private volatile int rootRecoveryAttempts;
     private volatile boolean rootChecked;
     private volatile boolean rootAvailable;
+    // Deduplicated merged-rule total (domains + IP-CIDR), cached in prefs
+    // so state polls never re-merge 116k lines.
+    private volatile int mergedTotalCount;
+    private volatile List<String> mergedIpRules = java.util.Collections.emptyList();
+    // Attribution for merged-provider hits, rebuilt whenever merged rules
+    // are regenerated (init/update/rollback); null until first merge.
+    private volatile RuleLogic.AttributionIndex attributionIndex;
     private long logOffset;
     private boolean syncing;
     private static AdBlockEngine shared;
@@ -132,6 +147,7 @@ class AdBlockEngine {
         this.prefs = this.context.getSharedPreferences("adblock", Context.MODE_PRIVATE);
         this.stats = new StatsStore(this.context);
         this.stats.setLogsEnabled(isStoreLogs());
+        this.mergedTotalCount = prefs.getInt("merged_total_count", 0);
         this.logOffset = prefs.getLong("log_offset", 0L);
         this.lastCollected = prefs.getLong("last_collected", 0L);
         rules.add(newRule("awa", "AWAvenue", "awa.yaml"));
@@ -140,17 +156,33 @@ class AdBlockEngine {
         actions.execute(new Runnable() {
             @Override public void run() { initialize(); }
         });
-        monitor.scheduleWithFixedDelay(new Runnable() {
+        final Runnable[] monitorTask = new Runnable[1];
+        monitorTask[0] = new Runnable() {
             @Override public void run() {
                 if (shutDown) return;
+                // Schedule the next pass first so an exception below can
+                // never kill monitoring. Adaptive interval: snappy while
+                // running, lazy while stopped.
+                monitor.schedule(monitorTask[0], (running || busy) ? 2 : 15, TimeUnit.SECONDS);
                 try { syncLog(); } catch (Throwable ignored) {}
                 if (!busy) checkCore();
+                // Root core died unexpectedly: recover instead of leaving
+                // stale ip rules / TUN routing blackholing traffic.
+                if (isRootMode() && isDesiredRunning() && wasRunning && !running
+                        && !busy && !updating && !rootRecoveryQueued && !isVpnActive()) {
+                    rootRecoveryQueued = true;
+                    actions.execute(new Runnable() {
+                        @Override public void run() { recoverRootCore(); }
+                    });
+                }
+                wasRunning = running;
                 if (!isVpnMode() && !busy && running && !vpnStopQueued && isVpnActive()) {
                     vpnStopQueued = true;
                     actions.execute(new Runnable() {
                         @Override public void run() {
                             vpnStopQueued = false;
                             if (running && isVpnActive() && !busy) {
+                                setDesiredRunning(false);
                                 stopCore();
                                 if (!running) {
                                     error = "检测到其他 VPN，已自动关闭拦截";
@@ -195,7 +227,8 @@ class AdBlockEngine {
                     }
                 }
             }
-        }, 1, 1, TimeUnit.SECONDS);
+        };
+        monitor.schedule(monitorTask[0], 1, TimeUnit.SECONDS);
     }
 
     private RuleInfo newRule(String id, String name, String filename) {
@@ -224,6 +257,88 @@ class AdBlockEngine {
 
     boolean isRootMode() {
         return "root".equals(mode());
+    }
+
+    boolean isDesiredRunning() {
+        return prefs.getBoolean("desired_running", false);
+    }
+
+    void setDesiredRunning(boolean desired) {
+        prefs.edit().putBoolean("desired_running", desired).apply();
+    }
+
+    /**
+     * Per-install random secret for the mihomo external controller, so
+     * other local apps cannot drive the core or read its connections.
+     */
+    private String controllerSecret() {
+        String secret = prefs.getString("controller_secret", "");
+        if (secret == null || secret.length() < 32 || LEGACY_SECRET.equals(secret)) {
+            byte[] raw = new byte[32];
+            new SecureRandom().nextBytes(raw);
+            StringBuilder hex = new StringBuilder(raw.length * 2);
+            for (byte b : raw) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            secret = hex.toString();
+            prefs.edit().putString("controller_secret", secret).commit();
+        }
+        return secret;
+    }
+
+    private boolean isValidIface(String iface) {
+        return iface != null && IFACE_PATTERN.matcher(iface).matches()
+                && !iface.startsWith("tun") && !iface.startsWith("utun") && !"lo".equals(iface);
+    }
+
+    /** Poll the controller until the core answers or the deadline passes. */
+    private boolean waitCoreRunning(int seconds) {
+        for (int i = 0; i < seconds * 2; i++) {
+            checkCore();
+            if (running) return true;
+            try { Thread.sleep(500); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return running;
+            }
+        }
+        checkCore();
+        return running;
+    }
+
+    /**
+     * Root core exited while it was supposed to run. Restart it with
+     * backoff; if that keeps failing, clean up routing and tell the user
+     * rather than leaving traffic blackholed.
+     */
+    private void recoverRootCore() {
+        boolean markedBusy = false;
+        try {
+            if (!isRootMode() || !isDesiredRunning() || busy || updating) return;
+            setBusy(true, "正在恢复内核");
+            markedBusy = true;
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                rootRecoveryAttempts = attempt;
+                try { Thread.sleep(1000L << (attempt - 1)); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (!isDesiredRunning()) return;
+                startCoreQuiet();
+                if (waitCoreRunning(6)) {
+                    rootRecoveryAttempts = 0;
+                    error = "";
+                    try { stats.addLog("app", "内核恢复", "核心异常退出后已自动重启", "", "成功"); } catch (Throwable ignored) {}
+                    return;
+                }
+            }
+            stopCoreQuiet();
+            setDesiredRunning(false);
+            error = "内核多次异常退出，已自动关闭拦截以恢复网络";
+            toast(error);
+            try { stats.addLog("app", "内核恢复", error, "", "失败"); } catch (Throwable ignored) {}
+        } finally {
+            rootRecoveryAttempts = 0;
+            rootRecoveryQueued = false;
+            if (markedBusy) setBusy(false, "");
+        }
     }
 
     boolean isRootAvailable() {
@@ -293,20 +408,25 @@ class AdBlockEngine {
                     out.write(invalid);
                 }
             }
-            HttpURLConnection c = null;
-            try {
-                c = (HttpURLConnection) new URL("http://127.0.0.1:19090/restart").openConnection();
-                c.setConnectTimeout(1000);
-                c.setReadTimeout(1000);
-                c.setRequestMethod("POST");
-                c.setRequestProperty("Authorization", "Bearer " + SECRET);
-                c.setDoOutput(true);
-                c.getOutputStream().close();
-                int code = c.getResponseCode();
-                if (code < 200 || code >= 300) return false;
-            } finally {
-                if (c != null) c.disconnect();
+            boolean restarted = false;
+            for (String secret : new String[]{LEGACY_SECRET, controllerSecret()}) {
+                HttpURLConnection c = null;
+                try {
+                    c = (HttpURLConnection) new URL("http://127.0.0.1:19090/restart").openConnection();
+                    c.setConnectTimeout(1000);
+                    c.setReadTimeout(1000);
+                    c.setRequestMethod("POST");
+                    c.setRequestProperty("Authorization", "Bearer " + secret);
+                    c.setDoOutput(true);
+                    c.getOutputStream().close();
+                    int code = c.getResponseCode();
+                    if (code >= 200 && code < 300) { restarted = true; break; }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (c != null) c.disconnect();
+                }
             }
+            if (!restarted) return false;
         } catch (Throwable ignored) {
             return false;
         }
@@ -447,6 +567,8 @@ class AdBlockEngine {
         try {
             ensureRuleAssets();
             normalizeAntiFile();
+            normalizeXbgFile();
+            regenerateMergedRules();
             loadRuleMetadata();
             refreshRootAvailability();
             initialized = true;
@@ -542,12 +664,13 @@ class AdBlockEngine {
             String line;
             while ((line = br.readLine()) != null) {
                 if ("awa".equals(r.id)) {
-                    if (line.matches("^\\s*-\\s*(DOMAIN|DOMAIN-SUFFIX),.*")) count++;
+                    if (line.matches("^\\s*-\\s*(DOMAIN|DOMAIN-SUFFIX|IP-CIDR6?),.*")) count++;
                 } else if ("anti".equals(r.id)) {
                     String s = line.trim();
                     if (!s.isEmpty() && !s.startsWith("#")) count++;
                 } else {
-                    if (line.startsWith("+.") || line.startsWith("domain:") || line.startsWith("full:")) count++;
+                    String s = line.trim();
+                    if (!s.isEmpty() && !s.startsWith("#") && s.contains(".")) count++;
                 }
             }
         } catch (Throwable ignored) {}
@@ -584,7 +707,7 @@ class AdBlockEngine {
             ensureBinary();
             if (!logFile.exists()) logFile.createNewFile();
             String iface = iface();
-            if (iface.isEmpty() || iface.startsWith("tun") || iface.startsWith("utun") || iface.equals("lo")) {
+            if (!isValidIface(iface)) {
                 error = "请先关闭其他 VPN/代理后重试";
                 toast(error);
                 return;
@@ -594,8 +717,14 @@ class AdBlockEngine {
             writeConfig(iface);
             String script = startScript(iface);
             String out = RootShell.run(script);
+            if (out.contains("ROUTE_CONFLICT")) {
+                error = "检测到其他代理的路由规则，请先关闭其他代理";
+                toast(error);
+                return;
+            }
             Thread.sleep(700);
             checkCore();
+            if (running) setDesiredRunning(true);
             if (!running) {
                 String tail = tailLog(8).replace('\n', ' ').trim();
                 error = "内核启动失败";
@@ -620,11 +749,16 @@ class AdBlockEngine {
         try {
             setBusy(true, "正在关闭");
             error = "";
-            RootShell.run(stopScript());
+            setDesiredRunning(false);
+            String out = RootShell.run(stopScript());
             Thread.sleep(300);
-            running = false;
-            rootIface = "";
-            stopped = true;
+            checkCore();
+            if (running) {
+                error = out.contains("ROOT_ERROR") ? "关闭失败: Root 命令未执行" : "关闭失败: 内核仍在运行";
+            } else {
+                rootIface = "";
+                stopped = true;
+            }
         } catch (Throwable t) {
             error = "关闭失败: " + t;
         } finally {
@@ -687,6 +821,91 @@ class AdBlockEngine {
         }
     }
 
+    private File mergedRulesFile() {
+        return new File(rulesDir, "merged.txt");
+    }
+
+    /**
+     * Regenerate rules/merged.txt (single deduplicated domain provider)
+     * from the three per-source files. Called on init, before config
+     * generation, after a successful update and after rollback — never
+     * from the monitor/state poll path.
+     *
+     * Failure policy: the previous merged.txt is left untouched (atomic
+     * tmp+rename, and an empty merge is rejected). Config generation
+     * then falls back to that previous merged file, or to the legacy
+     * three-provider layout if no merged file exists yet, so a merge
+     * failure can never block core startup. doUpdate treats a merge
+     * failure after a source update as a failed update and rolls back.
+     */
+    private synchronized boolean regenerateMergedRules() {
+        try {
+            if (!rulesDir.exists()) rulesDir.mkdirs();
+            RuleLogic.MergedRules merged = RuleLogic.mergeRules(
+                    readRuleBytes("awa"), readRuleBytes("anti"), readRuleBytes("xbg"));
+            if (merged.domainCount <= 0) return false;
+            File target = mergedRulesFile();
+            File tmp = new File(rulesDir, "merged.txt.tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(merged.domainData);
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.delete();
+                return false;
+            }
+            mergedIpRules = merged.ipCidrRules;
+            attributionIndex = merged.attribution;
+            mergedTotalCount = merged.totalCount();
+            prefs.edit()
+                    .putInt("merged_total_count", mergedTotalCount)
+                    .putInt("merged_domain_count", merged.domainCount)
+                    .putInt("merged_ip_count", merged.ipCidrRules.size())
+                    .apply();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private byte[] readRuleBytes(String id) {
+        try {
+            RuleInfo r = findRule(id);
+            if (r == null || !r.file.exists()) return null;
+            return readBytes(r.file);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * Emit rule-providers + rules. Normal path: one merged domain
+     * provider plus AWA IP-CIDR entries as inline rules. Fallback (no
+     * usable merged file): the legacy three providers, so startup is
+     * never blocked by merge problems.
+     */
+    private void appendRuleConfig(StringBuilder b) {
+        boolean mergedOk = regenerateMergedRules();
+        File merged = mergedRulesFile();
+        if (mergedOk || (merged.exists() && merged.length() > 0)) {
+            List<String> ipRules = mergedOk ? mergedIpRules
+                    : RuleLogic.extractIpCidrRules(readRuleBytes("awa"));
+            b.append("rule-providers:\n");
+            b.append("  merged:\n    type: file\n    behavior: domain\n    format: text\n    path: '")
+                    .append(merged.getAbsolutePath()).append("'\n");
+            b.append("rules:\n  - RULE-SET,merged,REJECT\n");
+            for (String ip : ipRules) {
+                b.append("  - ").append(ip).append(",REJECT,no-resolve\n");
+            }
+            b.append("  - MATCH,DIRECT\n");
+            return;
+        }
+        b.append("rule-providers:\n");
+        b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
+        b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
+        b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
+        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+    }
+
     private void writeConfig(String iface) throws Exception {
         StringBuilder b = new StringBuilder();
         b.append("mixed-port: 0\n");
@@ -695,23 +914,33 @@ class AdBlockEngine {
         b.append("ipv6: true\n");
         b.append("routing-mark: 16777216\n");
         b.append("external-controller: 127.0.0.1:19090\n");
-        b.append("secret: \"").append(SECRET).append("\"\n");
+        b.append("secret: \"").append(controllerSecret()).append("\"\n");
         b.append("interface-name: \"").append(iface).append("\"\n");
         b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
         b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
         b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
-        b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
-        b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
-        b.append("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n");
+        appendDnsConfig(b);
         b.append("tun:\n  enable: true\n  stack: mixed\n  device: mihomo0\n  ipv6: true\n  auto-route: true\n  auto-detect-interface: false\n  dns-hijack:\n    - any:53\n  mtu: 9000\n");
-        b.append("rule-providers:\n");
-        b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
-        b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
-        b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
-        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+        appendRuleConfig(b);
         try (FileOutputStream out = new FileOutputStream(configFile)) {
             out.write(b.toString().getBytes(StandardCharsets.UTF_8));
         }
+    }
+
+    /**
+     * DNS via DoH only (DNSPod primary, AliDNS and Cloudflare as
+     * fallbacks) so plain-DNS
+     * hijacking on the local network cannot poison answers. The plain
+     * IPs under default-nameserver are used by mihomo solely to resolve
+     * the DoH hostnames themselves (it requires IP literals there);
+     * they never answer user queries. No 114 DNS anywhere.
+     */
+    private void appendDnsConfig(StringBuilder b) {
+        b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
+        b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
+        b.append("  default-nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n    - 1.1.1.1\n");
+        b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
+        b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
     }
 
     private void writeVpnConfig() throws Exception {
@@ -721,19 +950,13 @@ class AdBlockEngine {
         b.append("log-level: info\n");
         b.append("ipv6: true\n");
         b.append("external-controller: 127.0.0.1:19090\n");
-        b.append("secret: \"").append(SECRET).append("\"\n");
+        b.append("secret: \"").append(controllerSecret()).append("\"\n");
         b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
         b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
         b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
-        b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
-        b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
-        b.append("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n");
+        appendDnsConfig(b);
         b.append("tun:\n  enable: true\n  stack: gvisor\n  file-descriptor: 100\n  ipv6: true\n  inet4-address:\n    - 198.18.0.1/30\n  inet6-address:\n    - fdfe:dcba:9876::1/126\n  auto-route: false\n  auto-detect-interface: false\n  dns-mode: hijack\n  dns-hijack:\n    - any:53\n  mtu: 1500\n");
-        b.append("rule-providers:\n");
-        b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
-        b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
-        b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
-        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+        appendRuleConfig(b);
         try (FileOutputStream out = new FileOutputStream(vpnConfigFile)) {
             out.write(b.toString().getBytes(StandardCharsets.UTF_8));
         }
@@ -742,6 +965,7 @@ class AdBlockEngine {
     File prepareVpnConfig() throws Exception {
         ensureRuleAssets();
         normalizeAntiFile();
+        normalizeXbgFile();
         loadRuleMetadata();
         writeVpnConfig();
         return vpnConfigFile;
@@ -779,26 +1003,50 @@ class AdBlockEngine {
     }
 
 
+    /**
+     * Shell fragment: kill the recorded PID only if it is still our own
+     * mihomo binary (guards against PID reuse killing an unrelated process).
+     * Sets OWNED=1 when a live own core or our routes marker is present.
+     */
+    private String killOwnCoreScript() {
+        return "OWNED=0; [ -f $D/run/routes-owned ] && OWNED=1; " +
+            "if [ -f $D/run/core.pid ]; then pid=$(cat $D/run/core.pid 2>/dev/null); " +
+            "if [ -n \"$pid\" ] && grep -aq \"$D/bin/mihomo\" /proc/$pid/cmdline 2>/dev/null; then " +
+            "OWNED=1; kill $pid 2>/dev/null || true; sleep 0.6; fi; fi; ";
+    }
+
+    /**
+     * Shell fragment: remove only routing state this app created. The
+     * routes-owned marker is written at start; without it (and without a
+     * live own core) table 2022 may belong to another proxy, so leave it.
+     */
+    private String cleanupRoutesScript() {
+        return "if [ \"$OWNED\" = 1 ]; then " +
+            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p lookup 2022 2>/dev/null || break; done; " +
+            "ip route flush table 2022 2>/dev/null || true; " +
+            "ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
+            "rm -f $D/run/routes-owned; fi; ";
+    }
+
     private String startScript(String iface) {
         String log = logFile.getAbsolutePath();
         String cfg = configFile.getAbsolutePath();
         String home = files.getAbsolutePath();
-        return "umask 022; D=" + RUNTIME + "; " +
-            "if [ -f $D/run/core.pid ]; then kill $(cat $D/run/core.pid) 2>/dev/null || true; sleep 0.4; fi; " +
-            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p; done; " +
-            "for p in 8920 8995 9000 9001 9010; do ip rule del pref $p 2>/dev/null || true; done; " +
-            "ip route flush table 2022 2>/dev/null || true; ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
+        return "umask 022; D=" + RUNTIME + "; mkdir -p $D/run; " +
+            killOwnCoreScript() +
+            // Refuse to trample another proxy's table-2022 routing.
+            "if [ \"$OWNED\" != 1 ] && ip rule show 2>/dev/null | grep -q 'lookup 2022'; then echo ROUTE_CONFLICT; exit 0; fi; " +
+            cleanupRoutesScript() +
             ": > '" + log + "'; " +
             "cd '" + home + "'; nohup $D/bin/mihomo -d '" + home + "' -f '" + cfg + "' >> '" + log + "' 2>&1 & echo $! > $D/run/core.pid; " +
+            "touch $D/run/routes-owned; " +
             "sleep 1.5; tail -n 20 '" + log + "'";
     }
 
     private String stopScript() {
         return "D=" + RUNTIME + "; " +
-            "if [ -f $D/run/core.pid ]; then kill $(cat $D/run/core.pid) 2>/dev/null || true; sleep 0.6; fi; " +
-            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p; done; " +
-            "for p in 8920 8995 9000 9001 9010; do ip rule del pref $p 2>/dev/null || true; done; " +
-            "ip route flush table 2022 2>/dev/null || true; ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
+            killOwnCoreScript() +
+            cleanupRoutesScript() +
             "echo stopped";
     }
 
@@ -824,12 +1072,20 @@ class AdBlockEngine {
     }
 
     private void checkCore() {
+        if (checkCoreWithSecret(controllerSecret())) return;
+        // Migration: a core left running by a pre-1.5.6 build still uses
+        // the old hardcoded secret. Detect it so it can be stopped, but
+        // never write that secret into a new config.
+        checkCoreWithSecret(LEGACY_SECRET);
+    }
+
+    private boolean checkCoreWithSecret(String secret) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(CONTROLLER).openConnection();
             c.setConnectTimeout(700);
             c.setReadTimeout(700);
-            c.setRequestProperty("Authorization", "Bearer " + SECRET);
+            c.setRequestProperty("Authorization", "Bearer " + secret);
             int code = c.getResponseCode();
             if (code == 200) {
                 try (InputStream in = c.getInputStream()) {
@@ -846,14 +1102,15 @@ class AdBlockEngine {
                         if (a > 0 && b > a) coreVersion = body.substring(a + 1, b);
                     }
                 }
-            } else {
-                running = false;
+                return true;
             }
+            running = false;
         } catch (Throwable ignored) {
             running = false;
         } finally {
             if (c != null) c.disconnect();
         }
+        return false;
     }
 
     void setEnabled(final boolean enabled) {
@@ -906,11 +1163,14 @@ class AdBlockEngine {
         setBusy(true, "正在更新规则");
         updating = true;
         int updatedCount = 0, latestCount = 0, failedCount = 0;
+        final List<String> updatedIds = new ArrayList<String>();
+        boolean rolledBack = false;
         try {
             ensureRuleAssets();
             if ("all".equals(target) || "awa".equals(target)) {
                 String outcome = updateOne(findRule("awa"), AWA_URLS, "awa");
                 updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("awa");
                 latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
                 failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
                 logRuleResult("awa", outcome);
@@ -918,6 +1178,7 @@ class AdBlockEngine {
             if ("all".equals(target) || "anti".equals(target)) {
                 String outcome = updateOne(findRule("anti"), ANTI_URLS, "anti");
                 updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("anti");
                 latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
                 failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
                 logRuleResult("anti", outcome);
@@ -925,21 +1186,46 @@ class AdBlockEngine {
             if ("all".equals(target) || "xbg".equals(target)) {
                 String outcome = updateOne(findRule("xbg"), XBG_URLS, "xbg");
                 updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("xbg");
                 latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
                 failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
                 logRuleResult("xbg", outcome);
             }
             loadRuleMetadata();
+            // Regenerate the merged provider from the (possibly new)
+            // per-source files before any core restart picks it up. A
+            // merge failure after a source update counts as a failed
+            // update below and triggers rollback.
+            boolean mergedOk = updatedCount == 0 || regenerateMergedRules();
+            if (!mergedOk && !running) {
+                // Keep serving the previous merged file; regeneration is
+                // retried on next start/config write.
+                error = "规则合并失败，已保留旧合并规则";
+            }
             if (updatedCount > 0 && running && !mode().isEmpty()) {
-                if (isVpnMode()) {
-                    TunnelVpnService.restartCore();
-                } else {
-                    stopCoreQuiet();
-                    startCoreQuiet();
+                if (!mergedOk || !restartCoreAndWait()) {
+                    rolledBack = true;
+                    // New rules broke the core: restore the backups,
+                    // regenerate merged rules from the rolled-back files
+                    // and bring the core back on the previous rule set.
+                    boolean restored = restoreRuleBackups(updatedIds);
+                    loadRuleMetadata();
+                    boolean remerged = regenerateMergedRules();
+                    boolean recovered = restored && remerged && restartCoreAndWait();
+                    error = recovered ? "新规则导致内核启动失败，已回滚旧规则"
+                            : "新规则导致内核启动失败，回滚后仍无法启动";
+                    toast(error);
+                    try { stats.addLog("rule", "规则回滚", error, "", recovered ? "成功" : "失败"); } catch (Throwable ignored) {}
+                    if (!recovered && isRootMode()) {
+                        stopCoreQuiet();
+                        setDesiredRunning(false);
+                    }
                 }
             }
             String message;
-            if ("all".equals(target)) {
+            if (rolledBack) {
+                message = error;
+            } else if ("all".equals(target)) {
                 if (failedCount > 0) {
                     message = (updatedCount + latestCount > 0) ? "部分规则更新失败" : "规则更新失败";
                 } else if (updatedCount > 0) {
@@ -962,6 +1248,38 @@ class AdBlockEngine {
             updating = false;
             setBusy(false, "");
         }
+    }
+
+    /** Restart whichever core is active and wait until it answers. */
+    private boolean restartCoreAndWait() {
+        if (isVpnMode()) {
+            TunnelVpnService.restartCore();
+        } else {
+            stopCoreQuiet();
+            startCoreQuiet();
+        }
+        return waitCoreRunning(9);
+    }
+
+    private boolean restoreRuleBackups(List<String> ids) {
+        boolean restoredAny = false;
+        for (String id : ids) {
+            RuleInfo r = findRule(id);
+            if (r == null) continue;
+            File bak = new File(rulesDir, r.file.getName() + ".bak");
+            if (!bak.exists()) continue;
+            try {
+                byte[] data = readBytes(bak);
+                File tmp = new File(rulesDir, r.file.getName() + ".tmp");
+                try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(data); }
+                if (!tmp.renameTo(r.file)) {
+                    try (FileOutputStream out = new FileOutputStream(r.file)) { out.write(data); }
+                    tmp.delete();
+                }
+                restoredAny = true;
+            } catch (Throwable ignored) {}
+        }
+        return restoredAny;
     }
 
     private void logRuleResult(String id, String outcome) {
@@ -995,25 +1313,26 @@ class AdBlockEngine {
         for (String u : urls) {
             r.lastUrl = u;
             try {
-                byte[] data = httpGet(u);
+                byte[] data = httpGet(id, u);
                 if (data == null || data.length == 0) continue;
                 if (!validate(id, data)) continue;
                 if ("anti".equals(id)) data = normalizeAntiData(data);
-                if ("xbg".equals(id)) {
-                    String text = new String(data, StandardCharsets.UTF_8);
-                    boolean hasPlus = text.contains("\n+.") || text.startsWith("+.");
-                    if (!hasPlus) {
-                        StringBuilder converted = new StringBuilder();
-                        for (String l : text.split("\n")) {
-                            if (l.startsWith("domain:") || l.startsWith("full:")) {
-                                converted.append("+.").append(l.substring(l.indexOf(':') + 1).trim()).append('\n');
-                            }
-                        }
-                        data = converted.toString().getBytes(StandardCharsets.UTF_8);
-                    }
+                if ("xbg".equals(id)) data = RuleLogic.normalizeXbgData(data);
+                // Reject a rule set that shrank drastically: that is a
+                // truncated or hijacked mirror, not a legitimate update.
+                if (!RuleLogic.acceptableCount(RuleLogic.countData(id, data), countRules(r))) {
+                    continue;
                 }
                 byte[] old = r.file.exists() ? readBytes(r.file) : null;
                 boolean same = old != null && Arrays.equals(old, data);
+                if (!same && old != null) {
+                    // Keep the previous rules so a bad update that breaks
+                    // the core can be rolled back (see doUpdate).
+                    try (FileOutputStream bak = new FileOutputStream(
+                            new File(rulesDir, r.file.getName() + ".bak"))) {
+                        bak.write(old);
+                    } catch (Throwable ignored) {}
+                }
                 if (!same) {
                     File tmp = new File(rulesDir, r.file.getName() + ".tmp");
                     try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(data); }
@@ -1076,54 +1395,84 @@ class AdBlockEngine {
     }
 
     private void normalizeAntiFile() {
+        normalizeRuleFile("anti");
+    }
+
+    private void normalizeXbgFile() {
+        normalizeRuleFile("xbg");
+    }
+
+    /** Rewrite a built-in rule file in place if its format needs converting. */
+    private void normalizeRuleFile(String id) {
         try {
-            RuleInfo r = findRule("anti");
+            RuleInfo r = findRule(id);
             if (r == null || !r.file.exists()) return;
-            byte[] data = new byte[(int) r.file.length()];
-            try (FileInputStream in = new FileInputStream(r.file)) {
-                int pos = 0;
-                while (pos < data.length) {
-                    int n = in.read(data, pos, data.length - pos);
-                    if (n < 0) break;
-                    pos += n;
-                }
-            }
-            byte[] normalized = normalizeAntiData(data);
+            byte[] data = readBytes(r.file);
+            byte[] normalized = "anti".equals(id) ? normalizeAntiData(data)
+                    : RuleLogic.normalizeXbgData(data);
             if (normalized != data) {
                 try (FileOutputStream out = new FileOutputStream(r.file)) { out.write(normalized); }
             }
         } catch (Throwable ignored) {}
     }
 
-    private byte[] httpGet(String url) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(15000);
-            c.setReadTimeout(60000);
-            c.setRequestProperty("User-Agent", "Mozilla/5.0 DSH-AdBlock");
-            int code = c.getResponseCode();
-            if (code != 200) return null;
-            try (InputStream in = c.getInputStream()) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[1 << 15];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                return out.toByteArray();
+    /**
+     * Download one rule file with anti-hijack hardening: manual redirect
+     * handling (max 3 hops), every hop must be https on a per-source
+     * allowlisted host, per-source size cap, and the platform default
+     * TLS certificate/hostname verification (no custom trust managers).
+     */
+    private byte[] httpGet(String id, String url) {
+        int maxBytes = RuleLogic.maxBytesFor(id);
+        String current = url;
+        for (int hop = 0; hop <= 3; hop++) {
+            HttpURLConnection c = null;
+            try {
+                URL u = new URL(current);
+                if (!"https".equalsIgnoreCase(u.getProtocol())
+                        || !RuleLogic.isAllowedRuleHost(id, u.getHost())) {
+                    return null;
+                }
+                c = (HttpURLConnection) u.openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "Mozilla/5.0 DSH-AdBlock");
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String location = c.getHeaderField("Location");
+                    if (location == null || location.isEmpty() || hop == 3) return null;
+                    current = new URL(u, location).toString();
+                    continue;
+                }
+                if (code != 200) return null;
+                if (c.getContentLengthLong() > maxBytes) return null;
+                try (InputStream in = c.getInputStream()) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[1 << 15];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (out.size() + n > maxBytes) return null;
+                        out.write(buf, 0, n);
+                    }
+                    return out.toByteArray();
+                }
+            } catch (Throwable ignored) {
+                return null;
+            } finally {
+                if (c != null) c.disconnect();
             }
-        } catch (Throwable ignored) {
-        } finally {
-            if (c != null) c.disconnect();
         }
         return null;
     }
 
-    private boolean validate(String id, byte[] bytes) {
+    private boolean validate    private boolean validate(String id, byte[] bytes) {
+        if (RuleLogic.looksLikeHtml(bytes)) return false;
         String text = new String(bytes, StandardCharsets.UTF_8);
         if ("awa".equals(id)) {
             int count = 0;
             for (String l : text.split("\n")) if (l.trim().startsWith("- DOMAIN,")) count++;
-            return text.contains("payload:") && count >= 100;
+            return text.contains("payload:") && count >= 500;
         }
         if ("anti".equals(id)) {
             int count = 0;
@@ -1131,14 +1480,14 @@ class AdBlockEngine {
                 String s = l.trim();
                 if (!s.isEmpty() && !s.startsWith("#")) count++;
             }
-            return count >= 1000 && !text.toLowerCase(Locale.ROOT).contains("<html");
+            return count >= 50000 && !text.toLowerCase(Locale.ROOT).contains("<html");
         }
         int plus = 0, v2 = 0;
         for (String l : text.split("\n")) {
             if (l.startsWith("+.")) plus++;
             if (l.startsWith("domain:") || l.startsWith("full:")) v2++;
         }
-        return plus >= 50 || v2 >= 50;
+        return plus + v2 >= 150;
     }
 
     private void stopCoreQuiet() {
@@ -1152,13 +1501,48 @@ class AdBlockEngine {
             ensureBinary();
             if (!logFile.exists()) logFile.createNewFile();
             String iface = iface();
-            if (iface.isEmpty()) return;
+            if (!isValidIface(iface)) return;
             rootIface = iface;
             writeConfig(iface);
             RootShell.run(startScript(iface));
             Thread.sleep(700);
             checkCore();
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Map a core log match back to the per-source label statistics have
+     * always used. The merged provider reports RuleSet(merged) for every
+     * domain hit; attribution resolves it with the old first-match
+     * priority (awa > anti > xbg) so a domain both AWA and anti-AD could
+     * hit is still credited to AWA, exactly as in the three-provider
+     * layout. Inline IP-CIDR rules come from AWA. Anything unresolved
+     * keeps the original match text; events are never dropped.
+     */
+    private String attributeMatch(String domain, String match) {
+        if (match == null) return "";
+        if (match.startsWith("IP-CIDR")) return "RuleSet(awa)";
+        if (!"RuleSet(merged)".equals(match)) return match;
+        RuleLogic.AttributionIndex index = attributionIndex;
+        if (index == null) index = ensureAttributionIndex();
+        if (index == null) return match;
+        String source = index.attribute(domain);
+        return source == null ? match : "RuleSet(" + source + ")";
+    }
+
+    /**
+     * Build the attribution index once if a merged hit arrives before
+     * initialize() regenerated merged rules (monitor starts in the
+     * constructor). Normal rebuilds happen in regenerateMergedRules().
+     */
+    private synchronized RuleLogic.AttributionIndex ensureAttributionIndex() {
+        if (attributionIndex != null) return attributionIndex;
+        try {
+            RuleLogic.AttributionIndex built = RuleLogic.buildAttributionIndex(
+                    readRuleBytes("awa"), readRuleBytes("anti"), readRuleBytes("xbg"));
+            if (built.entryCount() > 0) attributionIndex = built;
+        } catch (Throwable ignored) {}
+        return attributionIndex;
     }
 
     private void syncLog() {
@@ -1192,7 +1576,8 @@ class AdBlockEngine {
                         ts = OffsetDateTime.parse(m.group(1)).toInstant().toEpochMilli();
                     } catch (Throwable ignored) {}
                     String domain = m.group(2).toLowerCase(Locale.ROOT);
-                    events.add(new StatsStore.Event(ts, domain, m.group(3)));
+                    events.add(new StatsStore.Event(ts, domain,
+                            attributeMatch(domain, m.group(3))));
                 }
                 stats.addEvents(events);
                 lastCollected = System.currentTimeMillis();
@@ -1252,6 +1637,9 @@ class AdBlockEngine {
                 arr.put(o);
             }
             root.put("rules", arr);
+            // Deduplicated union (+ IP-CIDR), not the per-source sum:
+            // the sources overlap heavily. Cached at merge time.
+            root.put("totalRuleCount", mergedTotalCount);
             root.put("stats", stats.summaryJson());
             return root.toString();
         } catch (Throwable t) {

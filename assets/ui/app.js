@@ -532,6 +532,9 @@
   }
 
   function sumRuleCount() {
+    // Engine reports the deduplicated union (+ IP-CIDR); the three
+    // sources overlap heavily, so summing per-source counts overstates.
+    if (Number(state.totalRuleCount) > 0) return Number(state.totalRuleCount);
     var total = 0;
     (state.rules || []).forEach(function (r) { total += Number(r.count) || 0; });
     return total;
@@ -995,7 +998,12 @@
     $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
     applyTab();
     poll();
-    setInterval(poll, 1000);
+    // Poll gently and only while visible: this UI can stay open in the
+    // background and every poll rebuilds the full state on the Java side.
+    setInterval(function () { if (!document.hidden) poll(); }, 3000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) poll();
+    });
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

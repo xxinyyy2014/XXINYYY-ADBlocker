@@ -38,6 +38,8 @@ class StatsStore {
     private final SimpleDateFormat timeFormat = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA);
     private final SimpleDateFormat fullFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
     private long lastPrune;
+    private JSONObject cachedSummary;
+    private long cachedSummaryAt;
     private volatile boolean logsEnabled = true;
 
     StatsStore(Context context) {
@@ -71,6 +73,7 @@ class StatsStore {
 
     synchronized void addEvents(List<Event> events) {
         if (events == null || events.isEmpty()) return;
+        cachedSummary = null;
         boolean saveLogs = logsEnabled;
         SQLiteDatabase db = helper.getWritableDatabase();
         db.beginTransaction();
@@ -126,6 +129,7 @@ class StatsStore {
     }
 
     synchronized void clear() {
+        cachedSummary = null;
         helper.getWritableDatabase().delete("events", null, null);
     }
 
@@ -164,6 +168,17 @@ class StatsStore {
     }
 
     synchronized JSONObject summaryJson() throws Exception {
+        // The UI polls state every few seconds; serving a short-lived
+        // cache keeps that from turning into dozens of SQL queries.
+        long now = System.currentTimeMillis();
+        if (cachedSummary != null && now - cachedSummaryAt < 5000L) return cachedSummary;
+        JSONObject result = buildSummaryJson();
+        cachedSummary = result;
+        cachedSummaryAt = now;
+        return result;
+    }
+
+    private JSONObject buildSummaryJson() throws Exception {
         long todayStart = dayStart(0);
         long tomorrowStart = dayStart(-1);
         long weekStart = dayStart(6);
@@ -177,27 +192,37 @@ class StatsStore {
         s.put("week", weekCount);
         s.put("avg", Math.round(weekCount / 7.0));
 
+        // One GROUP BY query for the last 30 days instead of 37 COUNTs.
+        HashMap<String, Long> byDay = new HashMap<String, Long>();
+        Cursor dc = helper.getReadableDatabase().rawQuery(
+                "SELECT strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') AS d, COUNT(*) AS c "
+                        + "FROM events WHERE ts >= ? AND ts < ? GROUP BY d",
+                new String[]{String.valueOf(dayStart(29)), String.valueOf(tomorrowStart)});
+        try {
+            while (dc.moveToNext()) byDay.put(dc.getString(0), dc.getLong(1));
+        } finally { dc.close(); }
+        SimpleDateFormat dateKey = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
+        SimpleDateFormat dateLabel = new SimpleDateFormat("MM-dd", Locale.CHINA);
+
         JSONArray days = new JSONArray();
         for (int i = 6; i >= 0; i--) {
             long a = dayStart(i);
-            long b = dayStart(i - 1);
             JSONObject d = new JSONObject();
-            d.put("label", new SimpleDateFormat("MM-dd", Locale.CHINA).format(new Date(a)));
-            d.put("count", count("ts >= ? AND ts < ?", new String[]{String.valueOf(a), String.valueOf(b)}));
+            d.put("label", dateLabel.format(new Date(a)));
+            Long n = byDay.get(dateKey.format(new Date(a)));
+            d.put("count", n == null ? 0L : n);
             days.put(d);
         }
         s.put("days", days);
 
         JSONArray days30 = new JSONArray();
-        SimpleDateFormat dateKey = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
-        SimpleDateFormat dateLabel = new SimpleDateFormat("MM-dd", Locale.CHINA);
         for (int i = 29; i >= 0; i--) {
             long a = dayStart(i);
-            long b = dayStart(i - 1);
             JSONObject d = new JSONObject();
             d.put("date", dateKey.format(new Date(a)));
             d.put("label", dateLabel.format(new Date(a)));
-            d.put("count", count("ts >= ? AND ts < ?", new String[]{String.valueOf(a), String.valueOf(b)}));
+            Long n = byDay.get(dateKey.format(new Date(a)));
+            d.put("count", n == null ? 0L : n);
             days30.put(d);
         }
         s.put("days30", days30);
