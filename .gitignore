@@ -1,0 +1,27 @@
+# Build output
+/build/
+/gen/
+/*.apk
+/*.idsig
+/adblock-app.apk
+/adblock-app.apk.idsig
+
+# Local test artifacts and copied binaries
+/bin/
+/bin-host/
+/test-config/
+
+# Generated native dependencies (see scripts/build-deps.sh)
+/assets/mihomo.bin
+/build-tools/*.so
+
+# Signing material must never be committed
+/keystore.jks
+*.jks
+*.keystore
+
+# Editors and OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/

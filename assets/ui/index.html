@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="color-scheme" content="dark light">
+  <title>XXINYYY ADBlocker</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="shield" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M12 2.4 20.2 5.8v5.5c0 5-3.3 8.6-8.2 10.4-4.9-1.8-8.2-5.4-8.2-10.4V5.8L12 2.4Z" fill="currentColor" opacity=".2"/>
+            <path d="M12 2.4 20.2 5.8v5.5c0 5-3.3 8.6-8.2 10.4-4.9-1.8-8.2-5.4-8.2-10.4V5.8L12 2.4Z" stroke="currentColor" stroke-width="1.7"/>
+            <path d="m8.2 12.1 2.5 2.5 5.1-5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>XXINYYY ADBlocker</h1>
+          <span id="appVersion">—</span>
+        </div>
+      </div>
+      <div class="status-chip" id="statusChip">
+        <i></i><span id="statusChipText">连接中</span>
+      </div>
+    </header>
+
+    <div class="error-banner" id="errorBanner" hidden></div>
+
+    <main id="main">
+      <section class="tab" id="tab-home">
+        <div class="hero-card card hero-center">
+          <div class="eyebrow">拦截开关</div>
+          <button class="m3-switch hero-switch" id="mainSwitch" type="button" role="switch" aria-checked="false" aria-label="广告拦截开关">
+            <span class="switch-thumb"></span>
+          </button>
+          <div class="hero-state" id="heroState">已关闭</div>
+        </div>
+
+        <div class="section-head">
+          <h2>概览</h2>
+          <button class="btn tonal small" id="gotoStats" type="button">查看统计</button>
+        </div>
+        <div class="metric-grid metric-grid-3">
+          <div class="card metric">
+            <span>今日拦截</span>
+            <strong id="homeToday">0</strong>
+          </div>
+          <div class="card metric">
+            <span>本周拦截</span>
+            <strong id="homeWeek">0</strong>
+          </div>
+          <div class="card metric">
+            <span>累计拦截</span>
+            <strong id="homeTotal">0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>近 7 天趋势</h2>
+            <span class="card-title-note">次数</span>
+          </div>
+          <div class="chart compact" id="homeChart"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>最近拦截</h2>
+            <span class="card-title-note">连接</span>
+          </div>
+          <div id="homeRecent"></div>
+        </div>
+      </section>
+
+      <section class="tab" id="tab-stats" hidden>
+        <div class="section-head"><h2>统计</h2></div>
+
+        <div class="stats-hero card">
+          <div class="stats-hero-top">
+            <div class="stats-hero-label">今日拦截</div>
+            <div class="segmented compact" id="chartRange">
+              <button type="button" data-range="week" class="active">按周</button>
+              <button type="button" data-range="month">按月</button>
+              <button type="button" data-range="year">按年</button>
+            </div>
+          </div>
+          <div class="stats-hero-num"><b id="statsBigToday">0</b><span>次</span></div>
+          <div class="stats-hero-meta">
+            <span class="chip" id="statsWeekChip">近 7 天 0 次</span>
+            <span id="statsDelta">日均 0 次</span>
+          </div>
+          <div class="spark"><svg id="statsSpark" viewBox="0 0 600 76" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+          <div class="axis" id="statsAxis"></div>
+        </div>
+
+        <div class="metric-grid metric-grid-3">
+          <div class="card metric">
+            <span>本月拦截</span>
+            <strong id="statsMonth">0</strong>
+          </div>
+          <div class="card metric">
+            <span>累计拦截</span>
+            <strong id="statsTotal">0</strong>
+          </div>
+          <div class="card metric">
+            <span id="statsAvgLabel">日均（7 天）</span>
+            <strong id="statsAvg">0</strong>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>近 7 天趋势</h2>
+            <span class="card-title-note" id="statsWeekSum"></span>
+          </div>
+          <div class="chart" id="statsChart"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>近 30 天分布</h2>
+            <span class="card-title-note" id="statsHeatNote"></span>
+          </div>
+          <div class="heat" id="statsHeat"></div>
+          <div class="heat-legend">
+            <span>少</span><i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i><span>多</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>拦截排行</h2>
+            <div class="segmented compact" id="rankMode">
+              <button type="button" data-rank-mode="today" class="active">今日</button>
+              <button type="button" data-rank-mode="month">本月</button>
+            </div>
+          </div>
+          <div id="statsRank"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>最近拦截</h2>
+            <span class="card-title-note">连接</span>
+          </div>
+          <div id="recentList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>按规则</h2>
+            <span class="card-title-note">今日 / 本月 / 累计</span>
+          </div>
+          <div id="statsByRule"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>数据</h2>
+          </div>
+          <div class="data-rows">
+            <div><span>拦截规则</span><b id="statsRuleCount">—</b></div>
+            <div><span>数据源</span><b>AWAvenue + anti-AD + 小报告</b></div>
+            <div><span>最后采集</span><b id="statsLastCollected">—</b></div>
+            <div><span>上次清空</span><b id="statsLastReset">—</b></div>
+          </div>
+          <button class="danger-btn" id="clearStats" type="button">清空统计</button>
+        </div>
+      </section>
+
+      <section class="tab" id="tab-rules" hidden>
+        <div class="section-head">
+          <h2>规则来源</h2>
+          <button class="btn filled small" id="updateAll" type="button" data-target="all">更新全部</button>
+        </div>
+        <div class="card auto-update-card">
+          <div>
+            <div class="auto-update-title">自动更新</div>
+            <div class="auto-update-sub">每 24 小时检查全部规则</div>
+          </div>
+          <button class="small-switch" id="autoUpdateSwitch" type="button" role="switch" aria-checked="false" aria-label="自动更新">
+            <span></span>
+          </button>
+        </div>
+        <div class="rule-total-line">
+          <span>当前总规则数</span>
+          <b id="totalRuleCount">—</b>
+        </div>
+        <div id="ruleCards"></div>
+
+        <div class="card">
+          <div class="card-title">
+            <h2>规则更新日志</h2>
+            <button class="btn tonal small" id="clearRuleLogs" type="button">清空日志</button>
+          </div>
+          <div id="ruleLogList"></div>
+        </div>
+      </section>
+
+      <section class="tab" id="tab-logs" hidden>
+        <div class="section-head">
+          <h2>日志</h2>
+          <div class="head-actions">
+            <button class="btn tonal small" id="refreshLogs" type="button">刷新</button>
+            <button class="btn tonal small" id="clearLogs" type="button">清空全部日志</button>
+          </div>
+        </div>
+        <div class="log-policy">拦截日志保留 7 天，最多 20,000 条；运行与规则日志保留 30 天，最多 2,000 条；日志总量约在 10 MB 内。</div>
+        <div class="filter-row" id="logFilters">
+          <button class="filter-chip active" type="button" data-log-filter="all">全部</button>
+          <button class="filter-chip" type="button" data-log-filter="block">拦截</button>
+          <button class="filter-chip" type="button" data-log-filter="rule">规则</button>
+          <button class="filter-chip" type="button" data-log-filter="app">运行</button>
+        </div>
+        <div class="card log-list-card">
+          <div id="logList"><div class="empty">暂无数据</div></div>
+        </div>
+      </section>
+
+      <section class="tab" id="tab-settings" hidden>
+        <div class="section-head">
+          <h2>设置</h2>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <h2>运行模式</h2>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div id="modeLabel">未选择</div>
+              <div class="setting-desc" id="modeDesc">请选择拦截方式</div>
+            </div>
+            <button class="btn tonal small" id="modeButton" type="button">切换</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <h2>外观</h2>
+          </div>
+          <div class="setting-title">主题模式</div>
+          <div class="segmented" id="themeMode">
+            <button type="button" data-theme-mode="auto">自动</button>
+            <button type="button" data-theme-mode="light">日间</button>
+            <button type="button" data-theme-mode="dark">夜间</button>
+          </div>
+          <div class="setting-row" id="amoledRow" hidden>
+            <span>AMOLED 纯黑</span>
+            <button class="small-switch" id="amoledSwitch" type="button" role="switch" aria-checked="false" aria-label="AMOLED 纯黑">
+              <span></span>
+            </button>
+          </div>
+          <div class="setting-title">主题色</div>
+          <div class="accent-grid" id="accentGrid"></div>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <h2>后台运行</h2>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div>后台隐藏</div>
+              <div class="setting-desc">切换到后台后从最近任务隐藏</div>
+            </div>
+            <button class="small-switch" id="hideRecentsSwitch" type="button" role="switch" aria-checked="false" aria-label="后台隐藏">
+              <span></span>
+            </button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div>后台锁定</div>
+              <div class="setting-desc">常驻通知并降低被系统清理的概率</div>
+            </div>
+            <button class="small-switch" id="keepAliveSwitch" type="button" role="switch" aria-checked="false" aria-label="后台锁定">
+              <span></span>
+            </button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div>电池不受限</div>
+              <div class="setting-desc" id="batteryDesc">请求忽略电池优化</div>
+            </div>
+            <button class="btn tonal small" id="batteryButton" type="button">去授权</button>
+          </div>
+        </div>
+        <div class="card intro-card">
+          <div class="card-title">
+            <h2>应用介绍</h2>
+          </div>
+          <p>XXINYYY ADBlocker 支持 Root 模式和隧道模式：Root 模式使用 KernelSU 运行 mihomo TUN；隧道模式使用系统 VPN 通道，不需要 Root。</p>
+          <p>两种模式都不修改或解密 HTTPS 流量。</p>
+          <p>规则来自 AWAvenue、anti-AD、小报告，只拦截广告域名连接，广告位占位仍会保留。</p>
+          <p>规则每 24 小时自动检查；拦截统计按被拒绝的连接数计算。</p>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button class="nav-item active" type="button" data-tab="home">
+        <span class="nav-indicator">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
+        </span>
+        <span>首页</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="stats">
+        <span class="nav-indicator">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 9.2h3V19H5zM10.5 5h3v14h-3zM16 13h3v6h-3z"/></svg>
+        </span>
+        <span>统计</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="rules">
+        <span class="nav-indicator">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z"/></svg>
+        </span>
+        <span>规则</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="logs">
+        <span class="nav-indicator">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>
+        </span>
+        <span>日志</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="settings">
+        <span class="nav-indicator">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.49.49 0 0 0 .12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+        </span>
+        <span>设置</span>
+      </button>
+    </nav>
+  </div>
+  <div class="modal-backdrop" id="modeModal" hidden>
+    <div class="modal-card">
+      <div class="eyebrow">运行模式</div>
+      <h2>选择拦截方式</h2>
+      <p class="modal-desc">隧道模式无需 Root，使用系统 VPN 通道；Root 模式需要 KernelSU 超级用户权限。</p>
+      <button class="mode-option" id="modeVpnButton" type="button">
+        <span class="mode-icon mode-key" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z" />
+          </svg>
+        </span>
+        <span class="mode-text">
+          <b>隧道模式</b>
+          <small>无 Root · VpnService + mihomo</small>
+        </span>
+      </button>
+      <button class="mode-option" id="modeRootButton" type="button">
+        <span class="mode-icon mode-hash" aria-hidden="true">#</span>
+        <span class="mode-text">
+          <b>Root 模式</b>
+          <small>KernelSU · mihomo Root TUN</small>
+        </span>
+      </button>
+      <div class="mode-status" id="modeRootHint">正在检测 Root…</div>
+      <div class="mode-actions">
+        <button class="btn tonal small" id="modeRecheck" type="button">重新检测 Root</button>
+        <button class="btn tonal small" id="modeClose" type="button" hidden>取消</button>
+      </div>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

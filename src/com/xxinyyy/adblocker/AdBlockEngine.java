@@ -1,0 +1,1275 @@
+package com.xxinyyy.adblocker;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.res.Configuration;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+class AdBlockEngine {
+    static final String RUNTIME = "/data/adb/dsh_adblock";
+    private static final String BIN = RUNTIME + "/bin/mihomo";
+    private static final String PID_FILE = RUNTIME + "/run/core.pid";
+    private static final String SECRET = "dsh-adblock-2027";
+    private static final String CONTROLLER = "http://127.0.0.1:19090/version";
+    private static final String ASSET_BINARY = "mihomo.bin";
+    private static final int AUTO_UPDATE_JOB_ID = 420001;
+    private static final String OUTCOME_UPDATED = "updated";
+    private static final String OUTCOME_LATEST = "latest";
+    private static final String OUTCOME_FAILED = "failed";
+
+    private static final String[] AWA_URLS = {
+        "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml",
+        "https://gcore.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml",
+        "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml",
+        "https://fastly.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml"
+    };
+    private static final String[] ANTI_URLS = {
+        "https://anti-ad.net/domains.txt",
+        "https://raw.githubusercontent.com/privacy-protection-tools/anti-AD/master/anti-ad-domains.txt",
+        "https://cdn.jsdelivr.net/gh/privacy-protection-tools/anti-AD@master/anti-ad-domains.txt"
+    };
+    private static final String[] XBG_URLS = {
+        "https://bufanche.com/xiaobaogao/rules/clash.txt",
+        "https://bufanche.com/xiaobaogao/rules/v2ray.txt"
+    };
+
+    static class RuleInfo {
+        String id;
+        String name;
+        String version = "";
+        String updated = "";
+        String fetched = "";
+        String status = "ok";
+        String error = "";
+        String lastUrl = "";
+        int count = 0;
+        File file;
+    }
+
+    private final Context context;
+    private final File files;
+    private final File rulesDir;
+    private final File logFile;
+    private final File configFile;
+    private final File vpnConfigFile;
+    private final File coreFile;
+    private final SharedPreferences prefs;
+    private final StatsStore stats;
+    private final ExecutorService actions = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
+    private final List<RuleInfo> rules = new ArrayList<RuleInfo>();
+    private final Pattern logPattern = Pattern.compile("time=\"([^\"]+)\".*--> ([^ ]+):[0-9]+ match ([^ ]+) using REJECT");
+    private final SimpleDateFormat displayFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
+
+    private volatile boolean running;
+    private volatile boolean busy;
+    private volatile boolean updating;
+    private volatile String busyText = "";
+    private volatile String error = "";
+    private volatile String coreVersion = "";
+    private volatile boolean initialized;
+    private volatile boolean shutDown;
+    private volatile long lastCollected;
+    private volatile boolean vpnStopQueued;
+    private volatile boolean ifaceRestartQueued;
+    private volatile String rootIface = "";
+    private volatile boolean rootChecked;
+    private volatile boolean rootAvailable;
+    private long logOffset;
+    private boolean syncing;
+    private static AdBlockEngine shared;
+
+    static synchronized AdBlockEngine get(Context context) {
+        if (shared == null) shared = new AdBlockEngine(context.getApplicationContext());
+        return shared;
+    }
+
+    AdBlockEngine(Context context) {
+        this.context = context.getApplicationContext();
+        this.files = this.context.getFilesDir();
+        this.rulesDir = new File(files, "rules");
+        this.logFile = new File(files, "core.log");
+        this.configFile = new File(files, "config.yaml");
+        this.vpnConfigFile = new File(files, "vpn-config.yaml");
+        this.coreFile = new File(files, "mihomo.bin");
+        this.prefs = this.context.getSharedPreferences("adblock", Context.MODE_PRIVATE);
+        this.stats = new StatsStore(this.context);
+        this.logOffset = prefs.getLong("log_offset", 0L);
+        this.lastCollected = prefs.getLong("last_collected", 0L);
+        rules.add(newRule("awa", "AWAvenue", "awa.yaml"));
+        rules.add(newRule("anti", "anti-AD", "anti.txt"));
+        rules.add(newRule("xbg", "小报告", "xbg.txt"));
+        actions.execute(new Runnable() {
+            @Override public void run() { initialize(); }
+        });
+        monitor.scheduleWithFixedDelay(new Runnable() {
+            @Override public void run() {
+                if (shutDown) return;
+                try { syncLog(); } catch (Throwable ignored) {}
+                if (!busy) checkCore();
+                if (!isVpnMode() && !busy && running && !vpnStopQueued && isVpnActive()) {
+                    vpnStopQueued = true;
+                    actions.execute(new Runnable() {
+                        @Override public void run() {
+                            vpnStopQueued = false;
+                            if (running && isVpnActive() && !busy) {
+                                stopCore();
+                                if (!running) {
+                                    error = "检测到其他 VPN，已自动关闭拦截";
+                                    toast(error);
+                                    try { stats.addLog("app", "自动关闭拦截", "检测到其他 VPN", "", "成功"); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    });
+                }
+                if (isRootMode() && running && !busy && !updating && !ifaceRestartQueued
+                        && !isVpnActive()) {
+                    final String active = activeIface();
+                    final String configured = rootIface;
+                    if (!active.isEmpty() && !configured.isEmpty() && !active.equals(configured)) {
+                        ifaceRestartQueued = true;
+                        actions.execute(new Runnable() {
+                            @Override public void run() {
+                                if (!isRootMode() || !running || busy || updating || isVpnActive()) {
+                                    ifaceRestartQueued = false;
+                                    return;
+                                }
+                                String now = activeIface();
+                                if (now.isEmpty() || now.equals(rootIface)) {
+                                    ifaceRestartQueued = false;
+                                    return;
+                                }
+                                try {
+                                    stopCoreQuiet();
+                                    startCoreQuiet();
+                                    if (running) {
+                                        error = "";
+                                        try {
+                                            stats.addLog("app", "网络切换", "自动重启核心，网卡 " + now, "", "成功");
+                                        } catch (Throwable ignored) {}
+                                    }
+                                } finally {
+                                    ifaceRestartQueued = false;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }, 1, 1, TimeUnit.SECONDS);
+    }
+
+    private RuleInfo newRule(String id, String name, String filename) {
+        RuleInfo r = new RuleInfo();
+        r.id = id; r.name = name; r.file = new File(rulesDir, filename);
+        return r;
+    }
+
+    void shutdown() {
+        shutDown = true;
+        monitor.shutdownNow();
+        actions.shutdownNow();
+    }
+
+    private String themeMode() {
+        return prefs.getString("theme_mode", "auto");
+    }
+
+    String mode() {
+        return prefs.getString("mode", "");
+    }
+
+    boolean isVpnMode() {
+        return "vpn".equals(mode());
+    }
+
+    boolean isRootMode() {
+        return "root".equals(mode());
+    }
+
+    boolean isRootAvailable() {
+        return rootAvailable;
+    }
+
+    boolean isRootChecked() {
+        return rootChecked;
+    }
+
+    void refreshRootAvailability() {
+        rootAvailable = RootShell.isAvailable();
+        rootChecked = true;
+    }
+
+    String setMode(String newMode) {
+        if (!"vpn".equals(newMode) && !"root".equals(newMode)) return "invalid";
+        String current = mode();
+        if (newMode.equals(current)) return "ok";
+        if ("root".equals(newMode)) {
+            refreshRootAvailability();
+            if (!rootAvailable) return "no_root";
+        }
+        if (current.isEmpty()) checkCore();
+        boolean active = running || busy || TunnelVpnService.isActive();
+        if (active) {
+            if ("vpn".equals(newMode)) {
+                // One-time import from the pre-mode versions: stop the legacy root core
+                // before switching to the VPN tunnel.
+                if (current.isEmpty()) {
+                    if (running) {
+                        refreshRootAvailability();
+                        if (rootAvailable) {
+                            try {
+                                RootShell.run(stopScript());
+                                Thread.sleep(300);
+                                running = false;
+                                rootIface = "";
+                            } catch (Throwable ignored) {
+                            }
+                        } else if (!stopLegacyCoreRootless()) {
+                            return "legacy";
+                        }
+                    }
+                } else {
+                    return "running";
+                }
+            } else if (!current.isEmpty()) {
+                return "running";
+            }
+        }
+        prefs.edit().putString("mode", newMode).apply();
+        return "ok";
+    }
+
+    /**
+     * Older versions had no mode preference but could leave their root mihomo
+     * process running after an app update or reinstall. Without root access we
+     * cannot kill it, but its own controller can re-exec it. Give it an invalid
+     * config so the re-exec fails and the old process exits (and cleans up TUN).
+     */
+    private boolean stopLegacyCoreRootless() {
+        try {
+            byte[] invalid = "invalid: [\n".getBytes(StandardCharsets.UTF_8);
+            for (File file : new File[]{configFile, vpnConfigFile}) {
+                try (FileOutputStream out = new FileOutputStream(file, false)) {
+                    out.write(invalid);
+                }
+            }
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL("http://127.0.0.1:19090/restart").openConnection();
+                c.setConnectTimeout(1000);
+                c.setReadTimeout(1000);
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Authorization", "Bearer " + SECRET);
+                c.setDoOutput(true);
+                c.getOutputStream().close();
+                int code = c.getResponseCode();
+                if (code < 200 || code >= 300) return false;
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+        for (int i = 0; i < 20; i++) {
+            try { Thread.sleep(150); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            checkCore();
+            if (!running) {
+                rootIface = "";
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void setThemeMode(String mode) {
+        if (!"auto".equals(mode) && !"light".equals(mode) && !"dark".equals(mode)) mode = "auto";
+        prefs.edit().putString("theme_mode", mode).apply();
+    }
+
+    void setAmoled(boolean on) {
+        prefs.edit().putBoolean("theme_amoled", on).apply();
+    }
+
+    private String themeAccent() {
+        return prefs.getString("theme_accent", "system");
+    }
+
+    void setAccent(String accent) {
+        if (accent == null || accent.isEmpty()) accent = "system";
+        prefs.edit().putString("theme_accent", accent).apply();
+    }
+
+    boolean isAutoUpdateEnabled() {
+        return prefs.getBoolean("auto_update", true);
+    }
+
+    void setAutoUpdate(boolean enabled) {
+        prefs.edit().putBoolean("auto_update", enabled).apply();
+        scheduleAutoUpdate(enabled);
+        toast(enabled ? "自动更新已开启" : "自动更新已关闭");
+    }
+
+    boolean isHideRecents() {
+        return prefs.getBoolean("hide_recents", false);
+    }
+
+    void setHideRecents(boolean enabled) {
+        prefs.edit().putBoolean("hide_recents", enabled).apply();
+    }
+
+    boolean isKeepAlive() {
+        return prefs.getBoolean("keep_alive", false);
+    }
+
+    void setKeepAlive(boolean enabled) {
+        prefs.edit().putBoolean("keep_alive", enabled).apply();
+    }
+
+    boolean isBatteryUnrestricted() {
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(context.getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    void ensureAutoUpdateScheduled() {
+        scheduleAutoUpdate(isAutoUpdateEnabled());
+    }
+
+    private void scheduleAutoUpdate(boolean enabled) {
+        try {
+            JobScheduler scheduler = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (scheduler == null) return;
+            if (!enabled) {
+                scheduler.cancel(AUTO_UPDATE_JOB_ID);
+                return;
+            }
+            if (scheduler.getPendingJob(AUTO_UPDATE_JOB_ID) != null) return;
+            JobInfo job = new JobInfo.Builder(AUTO_UPDATE_JOB_ID, new ComponentName(context, AutoUpdateService.class))
+                    .setPeriodic(24L * 60L * 60L * 1000L)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPersisted(true)
+                    .build();
+            scheduler.schedule(job);
+        } catch (Throwable ignored) {}
+    }
+
+    void runAutoUpdate(final Runnable done) {
+        if (busy) { done.run(); return; }
+        actions.execute(new Runnable() {
+            @Override public void run() {
+                if (!isAutoUpdateEnabled() || busy) {
+                    done.run();
+                    return;
+                }
+                doUpdate("all");
+                done.run();
+            }
+        });
+    }
+
+    private boolean systemDark() {
+        return (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private String systemAccentHex() {
+        try {
+            int id = context.getResources().getIdentifier("system_accent1_500", "color", "android");
+            if (id == 0) id = context.getResources().getIdentifier("system_accent1_600", "color", "android");
+            if (id == 0) return "";
+            return String.format(Locale.ROOT, "#%06X", 0xFFFFFF & context.getColor(id));
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private void toast(final String message) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try { Toast.makeText(context, message, Toast.LENGTH_SHORT).show(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void initialize() {
+        try {
+            ensureRuleAssets();
+            normalizeAntiFile();
+            loadRuleMetadata();
+            refreshRootAvailability();
+            initialized = true;
+            syncLog();
+        } catch (Throwable t) {
+            error = "初始化失败: " + t;
+        }
+    }
+
+    private void ensureRuleAssets() throws Exception {
+        if (!rulesDir.exists()) rulesDir.mkdirs();
+        for (RuleInfo r : rules) {
+            if (!r.file.exists() || r.file.length() < 100) {
+                copyAsset("rules/" + r.file.getName(), r.file);
+            }
+        }
+        if (!logFile.exists()) logFile.createNewFile();
+    }
+
+    private void copyAsset(String asset, File target) throws Exception {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        try (InputStream in = context.getAssets().open(asset); FileOutputStream out = new FileOutputStream(target)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    private void loadRuleMetadata() {
+        for (RuleInfo r : rules) {
+            r.count = countRules(r);
+            r.fetched = formatTime(prefs.getLong("fetched_" + r.id, r.file.lastModified()));
+            r.status = prefs.getString("status_" + r.id, "ok");
+            r.error = prefs.getString("error_" + r.id, "");
+            if ("awa".equals(r.id)) {
+                String version = headerValue(r.file, "#Version:");
+                r.version = version;
+                r.updated = cleanTime(headerValue(r.file, "#Update time:"));
+            } else if ("anti".equals(r.id)) {
+                String ver = headerValue(r.file, "#VER=");
+                r.version = ver;
+                r.updated = versionToTime(ver, 14, true);
+            } else {
+                String ver = headerValue(r.file, "# 清单版本 ");
+                if (ver.contains("，")) ver = ver.substring(0, ver.indexOf('，'));
+                ver = ver.trim();
+                r.version = ver;
+                r.updated = versionToTime(ver, 8, false);
+            }
+        }
+    }
+
+    private String headerValue(File file, String prefix) {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            String line;
+            int n = 0;
+            while ((line = br.readLine()) != null && n++ < 20) {
+                if (line.startsWith(prefix)) {
+                    String v = line.substring(prefix.length()).trim();
+                    return cleanTime(v);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private String versionToTime(String version, int dateLen, boolean hasTime) {
+        if (version == null) return "";
+        String digits = version.replaceAll("[^0-9]", "");
+        if (digits.length() < dateLen) return "";
+        String date = digits.substring(0, 4) + "-" + digits.substring(4, 6) + "-" + digits.substring(6, 8);
+        if (hasTime && digits.length() >= 14) {
+            return date + " " + digits.substring(8, 10) + ":" + digits.substring(10, 12) + ":" + digits.substring(12, 14);
+        }
+        return date;
+    }
+
+    private String cleanTime(String s) {
+        if (s == null) return "";
+        return s.replaceAll("\\s+UTC[+-]\\d+(?::\\d+)?\\s*$", "").trim();
+    }
+
+    private String formatTime(long millis) {
+        if (millis <= 0) return "";
+        return displayFormat.format(new Date(millis));
+    }
+
+    private int countRules(RuleInfo r) {
+        if (!r.file.exists()) return 0;
+        int count = 0;
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(r.file), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if ("awa".equals(r.id)) {
+                    if (line.matches("^\\s*-\\s*(DOMAIN|DOMAIN-SUFFIX),.*")) count++;
+                } else if ("anti".equals(r.id)) {
+                    String s = line.trim();
+                    if (!s.isEmpty() && !s.startsWith("#")) count++;
+                } else {
+                    if (line.startsWith("+.") || line.startsWith("domain:") || line.startsWith("full:")) count++;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return count;
+    }
+
+    private void setBusy(boolean value, String text) {
+        busy = value;
+        busyText = text == null ? "" : text;
+    }
+
+    private void startCore() {
+        String startedIface = "";
+        try {
+            setBusy(true, "正在开启");
+            error = "";
+            if (mode().isEmpty()) {
+                error = "请先选择运行模式";
+                return;
+            }
+            if (isVpnMode()) return;
+            ensureRuleAssets();
+            loadRuleMetadata();
+            if (!RootShell.isAvailable()) {
+                error = "请在 KernelSU 中为本应用开启超级用户权限";
+                toast(error);
+                return;
+            }
+            if (isVpnActive()) {
+                error = "检测到其他 VPN，请先关闭后再开启拦截";
+                toast(error);
+                return;
+            }
+            ensureBinary();
+            if (!logFile.exists()) logFile.createNewFile();
+            String iface = iface();
+            if (iface.isEmpty() || iface.startsWith("tun") || iface.startsWith("utun") || iface.equals("lo")) {
+                error = "请先关闭其他 VPN/代理后重试";
+                toast(error);
+                return;
+            }
+            startedIface = iface;
+            rootIface = iface;
+            writeConfig(iface);
+            String script = startScript(iface);
+            String out = RootShell.run(script);
+            Thread.sleep(700);
+            checkCore();
+            if (!running) {
+                String tail = tailLog(8).replace('\n', ' ').trim();
+                error = "内核启动失败";
+                if (!tail.isEmpty()) error = "内核启动失败: " + tail;
+            }
+        } catch (Throwable t) {
+            error = "启动失败: " + t;
+        } finally {
+            try {
+                if (running && error.isEmpty()) {
+                    stats.addLog("app", "开启拦截", "TUN / 网卡 " + startedIface, "", "成功");
+                } else {
+                    stats.addLog("app", "开启拦截", error.isEmpty() ? "启动失败" : error, "", "失败");
+                }
+            } catch (Throwable ignored) {}
+            setBusy(false, "");
+        }
+    }
+
+    private void stopCore() {
+        boolean stopped = false;
+        try {
+            setBusy(true, "正在关闭");
+            error = "";
+            RootShell.run(stopScript());
+            Thread.sleep(300);
+            running = false;
+            rootIface = "";
+            stopped = true;
+        } catch (Throwable t) {
+            error = "关闭失败: " + t;
+        } finally {
+            try {
+                if (stopped) stats.addLog("app", "关闭拦截", "", "", "成功");
+                else stats.addLog("app", "关闭拦截", error.isEmpty() ? "关闭失败" : error, "", "失败");
+            } catch (Throwable ignored) {}
+            setBusy(false, "");
+        }
+    }
+
+    private void ensureBinary() throws Exception {
+        if (!coreFile.exists() || coreFile.length() < 1000000) {
+            copyAsset(ASSET_BINARY, coreFile);
+        }
+        long size = coreFile.length();
+        String cmd = "D=" + RUNTIME + "; mkdir -p $D/bin $D/run; " +
+            "if [ ! -x $D/bin/mihomo ] || [ \"$(stat -c %s $D/bin/mihomo 2>/dev/null)\" != \"" + size + "\" ]; then " +
+            "cp '" + coreFile.getAbsolutePath() + "' $D/bin/mihomo && chmod 755 $D/bin/mihomo; fi; echo binary_ready";
+        String out = RootShell.run(cmd);
+        if (!out.contains("binary_ready")) throw new Exception("无法安装内核: " + firstLine(out));
+    }
+
+    private String iface() {
+        String out = RootShell.run("ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'").trim();
+        return out;
+    }
+
+    private boolean isVpnActive() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            NetworkCapabilities caps = active == null ? null : cm.getNetworkCapabilities(active);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+            Network[] networks = cm.getAllNetworks();
+            if (networks != null) {
+                for (Network network : networks) {
+                    NetworkCapabilities nc = cm.getNetworkCapabilities(network);
+                    if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private String activeIface() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return "";
+            Network network = cm.getActiveNetwork();
+            if (network == null) return "";
+            LinkProperties lp = cm.getLinkProperties(network);
+            if (lp == null) return "";
+            String name = lp.getInterfaceName();
+            return name == null ? "" : name;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private void writeConfig(String iface) throws Exception {
+        StringBuilder b = new StringBuilder();
+        b.append("mixed-port: 0\n");
+        b.append("mode: rule\n");
+        b.append("log-level: info\n");
+        b.append("ipv6: true\n");
+        b.append("routing-mark: 16777216\n");
+        b.append("external-controller: 127.0.0.1:19090\n");
+        b.append("secret: \"").append(SECRET).append("\"\n");
+        b.append("interface-name: \"").append(iface).append("\"\n");
+        b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
+        b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
+        b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
+        b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
+        b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
+        b.append("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n");
+        b.append("tun:\n  enable: true\n  stack: mixed\n  device: mihomo0\n  ipv6: true\n  auto-route: true\n  auto-detect-interface: false\n  dns-hijack:\n    - any:53\n  mtu: 9000\n");
+        b.append("rule-providers:\n");
+        b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
+        b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
+        b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
+        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+        try (FileOutputStream out = new FileOutputStream(configFile)) {
+            out.write(b.toString().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private void writeVpnConfig() throws Exception {
+        StringBuilder b = new StringBuilder();
+        b.append("mixed-port: 0\n");
+        b.append("mode: rule\n");
+        b.append("log-level: info\n");
+        b.append("ipv6: true\n");
+        b.append("external-controller: 127.0.0.1:19090\n");
+        b.append("secret: \"").append(SECRET).append("\"\n");
+        b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
+        b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
+        b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
+        b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
+        b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
+        b.append("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29\n");
+        b.append("tun:\n  enable: true\n  stack: gvisor\n  file-descriptor: 100\n  ipv6: true\n  inet4-address:\n    - 198.18.0.1/30\n  inet6-address:\n    - fdfe:dcba:9876::1/126\n  auto-route: false\n  auto-detect-interface: false\n  dns-mode: hijack\n  dns-hijack:\n    - any:53\n  mtu: 1500\n");
+        b.append("rule-providers:\n");
+        b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
+        b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
+        b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
+        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+        try (FileOutputStream out = new FileOutputStream(vpnConfigFile)) {
+            out.write(b.toString().getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    File prepareVpnConfig() throws Exception {
+        ensureRuleAssets();
+        normalizeAntiFile();
+        loadRuleMetadata();
+        writeVpnConfig();
+        return vpnConfigFile;
+    }
+
+    File coreLogFile() {
+        return logFile;
+    }
+
+    File vpnConfigFile() {
+        return vpnConfigFile;
+    }
+
+    void resetVpnLog() {
+        try (FileOutputStream out = new FileOutputStream(logFile, false)) {
+            out.write(new byte[0]);
+        } catch (Throwable ignored) {
+        }
+        logOffset = 0;
+        lastCollected = 0L;
+        prefs.edit().putLong("log_offset", 0L).putLong("last_collected", 0L).apply();
+    }
+
+    boolean isRunning() {
+        return running;
+    }
+
+    void clearVpnError() {
+        error = "";
+    }
+
+    void reportVpnError(String message) {
+        error = message == null ? "" : message;
+        if (error != null && !error.isEmpty()) toast(error);
+    }
+
+
+    private String startScript(String iface) {
+        String log = logFile.getAbsolutePath();
+        String cfg = configFile.getAbsolutePath();
+        String home = files.getAbsolutePath();
+        return "umask 022; D=" + RUNTIME + "; " +
+            "if [ -f $D/run/core.pid ]; then kill $(cat $D/run/core.pid) 2>/dev/null || true; sleep 0.4; fi; " +
+            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p; done; " +
+            "for p in 8920 8995 9000 9001 9010; do ip rule del pref $p 2>/dev/null || true; done; " +
+            "ip route flush table 2022 2>/dev/null || true; ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
+            ": > '" + log + "'; " +
+            "cd '" + home + "'; nohup $D/bin/mihomo -d '" + home + "' -f '" + cfg + "' >> '" + log + "' 2>&1 & echo $! > $D/run/core.pid; " +
+            "sleep 1.5; tail -n 20 '" + log + "'";
+    }
+
+    private String stopScript() {
+        return "D=" + RUNTIME + "; " +
+            "if [ -f $D/run/core.pid ]; then kill $(cat $D/run/core.pid) 2>/dev/null || true; sleep 0.6; fi; " +
+            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p; done; " +
+            "for p in 8920 8995 9000 9001 9010; do ip rule del pref $p 2>/dev/null || true; done; " +
+            "ip route flush table 2022 2>/dev/null || true; ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
+            "echo stopped";
+    }
+
+    private String tailLog(int lines) {
+        if (!logFile.exists()) return "";
+        StringBuilder b = new StringBuilder();
+        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(logFile), StandardCharsets.UTF_8))) {
+            String line;
+            List<String> keep = new ArrayList<String>();
+            while ((line = br.readLine()) != null) {
+                keep.add(line);
+                if (keep.size() > lines) keep.remove(0);
+            }
+            for (String s : keep) b.append(s).append('\n');
+        } catch (Throwable ignored) {}
+        return b.toString();
+    }
+
+    private String firstLine(String s) {
+        if (s == null) return "";
+        int i = s.indexOf('\n');
+        return i >= 0 ? s.substring(0, i) : s;
+    }
+
+    private void checkCore() {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(CONTROLLER).openConnection();
+            c.setConnectTimeout(700);
+            c.setReadTimeout(700);
+            c.setRequestProperty("Authorization", "Bearer " + SECRET);
+            int code = c.getResponseCode();
+            if (code == 200) {
+                try (InputStream in = c.getInputStream()) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    String body = out.toString("UTF-8");
+                    running = true;
+                    int idx = body.indexOf("\"version\"");
+                    if (idx >= 0) {
+                        int a = body.indexOf('"', idx + 9);
+                        int b = body.indexOf('"', a + 1);
+                        if (a > 0 && b > a) coreVersion = body.substring(a + 1, b);
+                    }
+                }
+            } else {
+                running = false;
+            }
+        } catch (Throwable ignored) {
+            running = false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    void setEnabled(final boolean enabled) {
+        if (mode().isEmpty() || isVpnMode()) return;
+        if (busy) return;
+        actions.execute(new Runnable() {
+            @Override public void run() {
+                if (enabled) startCore(); else stopCore();
+            }
+        });
+    }
+
+    void updateRules(final String target) {
+        if (busy) return;
+        actions.execute(new Runnable() {
+            @Override public void run() {
+                doUpdate(target);
+            }
+        });
+    }
+
+    void clearStats() {
+        actions.execute(new Runnable() {
+            @Override public void run() {
+                stats.clear();
+                prefs.edit().putLong("stats_reset_at", System.currentTimeMillis()).apply();
+                try {
+                    logOffset = logFile.length();
+                    prefs.edit().putLong("log_offset", logOffset).apply();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    void clearLogs(final String kind) {
+        actions.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    stats.clearLogs(kind);
+                    toast("日志已清空");
+                } catch (Throwable t) {
+                    toast("清空日志失败");
+                }
+            }
+        });
+    }
+
+    private void doUpdate(String target) {
+        if (busy) return;
+        setBusy(true, "正在更新规则");
+        updating = true;
+        int updatedCount = 0, latestCount = 0, failedCount = 0;
+        try {
+            ensureRuleAssets();
+            if ("all".equals(target) || "awa".equals(target)) {
+                String outcome = updateOne(findRule("awa"), AWA_URLS, "awa");
+                updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
+                failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
+                logRuleResult("awa", outcome);
+            }
+            if ("all".equals(target) || "anti".equals(target)) {
+                String outcome = updateOne(findRule("anti"), ANTI_URLS, "anti");
+                updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
+                failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
+                logRuleResult("anti", outcome);
+            }
+            if ("all".equals(target) || "xbg".equals(target)) {
+                String outcome = updateOne(findRule("xbg"), XBG_URLS, "xbg");
+                updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
+                latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
+                failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
+                logRuleResult("xbg", outcome);
+            }
+            loadRuleMetadata();
+            if (updatedCount > 0 && running && !mode().isEmpty()) {
+                if (isVpnMode()) {
+                    TunnelVpnService.restartCore();
+                } else {
+                    stopCoreQuiet();
+                    startCoreQuiet();
+                }
+            }
+            String message;
+            if ("all".equals(target)) {
+                if (failedCount > 0) {
+                    message = (updatedCount + latestCount > 0) ? "部分规则更新失败" : "规则更新失败";
+                } else if (updatedCount > 0) {
+                    message = "规则已更新 " + updatedCount + " 项" + (latestCount > 0 ? "，其余已是最新" : "");
+                } else {
+                    message = "规则已是最新";
+                }
+            } else {
+                RuleInfo only = findRule(target);
+                String name = only == null ? "规则" : only.name;
+                if (failedCount > 0) message = name + " 更新失败";
+                else if (updatedCount > 0) message = name + " 已更新";
+                else message = name + " 已是最新";
+            }
+            toast(message);
+        } catch (Throwable t) {
+            toast("规则更新失败");
+            try { stats.addLog("rule", "规则更新", "更新出错: " + t, "", "失败"); } catch (Throwable ignored) {}
+        } finally {
+            updating = false;
+            setBusy(false, "");
+        }
+    }
+
+    private void logRuleResult(String id, String outcome) {
+        RuleInfo r = findRule(id);
+        if (r == null) return;
+        try {
+            String result;
+            String detail;
+            if (OUTCOME_UPDATED.equals(outcome)) {
+                result = "已更新";
+                detail = "规则数量 " + countRules(r);
+            } else if (OUTCOME_LATEST.equals(outcome)) {
+                result = "已是最新";
+                detail = "云端与本地一致，已跳过";
+            } else {
+                result = "失败 - " + (r.error.isEmpty() ? "未知错误" : r.error);
+                detail = "已保留旧规则";
+            }
+            stats.addLog("rule", r.name, detail, r.lastUrl, result);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private RuleInfo findRule(String id) {
+        for (RuleInfo r : rules) if (r.id.equals(id)) return r;
+        return null;
+    }
+
+    private String updateOne(RuleInfo r, String[] urls, String id) {
+        if (r == null) return OUTCOME_FAILED;
+        for (String u : urls) {
+            r.lastUrl = u;
+            try {
+                byte[] data = httpGet(u);
+                if (data == null || data.length == 0) continue;
+                if (!validate(id, data)) continue;
+                if ("anti".equals(id)) data = normalizeAntiData(data);
+                if ("xbg".equals(id)) {
+                    String text = new String(data, StandardCharsets.UTF_8);
+                    boolean hasPlus = text.contains("\n+.") || text.startsWith("+.");
+                    if (!hasPlus) {
+                        StringBuilder converted = new StringBuilder();
+                        for (String l : text.split("\n")) {
+                            if (l.startsWith("domain:") || l.startsWith("full:")) {
+                                converted.append("+.").append(l.substring(l.indexOf(':') + 1).trim()).append('\n');
+                            }
+                        }
+                        data = converted.toString().getBytes(StandardCharsets.UTF_8);
+                    }
+                }
+                byte[] old = r.file.exists() ? readBytes(r.file) : null;
+                boolean same = old != null && Arrays.equals(old, data);
+                if (!same) {
+                    File tmp = new File(rulesDir, r.file.getName() + ".tmp");
+                    try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(data); }
+                    if (!tmp.renameTo(r.file)) {
+                        try (FileOutputStream out = new FileOutputStream(r.file)) { out.write(data); }
+                        tmp.delete();
+                    }
+                }
+                r.status = "ok";
+                r.error = "";
+                r.fetched = formatTime(System.currentTimeMillis());
+                prefs.edit().putLong("fetched_" + id, System.currentTimeMillis())
+                        .putString("status_" + id, "ok").putString("error_" + id, "").apply();
+                return same ? OUTCOME_LATEST : OUTCOME_UPDATED;
+            } catch (Throwable ignored) {
+            }
+        }
+        r.status = "fail";
+        r.error = "下载或校验失败，已保留旧文件";
+        prefs.edit().putString("status_" + id, "fail").putString("error_" + id, r.error).apply();
+        return OUTCOME_FAILED;
+    }
+
+    private byte[] readBytes(File file) throws Exception {
+        byte[] data = new byte[(int) file.length()];
+        try (FileInputStream in = new FileInputStream(file)) {
+            int pos = 0;
+            while (pos < data.length) {
+                int n = in.read(data, pos, data.length - pos);
+                if (n < 0) break;
+                pos += n;
+            }
+        }
+        return data;
+    }
+
+    private byte[] normalizeAntiData(byte[] data) {
+        String text = new String(data, StandardCharsets.UTF_8);
+        boolean needs = false;
+        for (String l : text.split("\n", -1)) {
+            String s = l.trim();
+            if (!s.isEmpty() && !s.startsWith("#") && !s.startsWith("+.") && !s.startsWith(".")) {
+                needs = true;
+                break;
+            }
+        }
+        if (!needs) return data;
+        StringBuilder out = new StringBuilder(text.length() + 1024);
+        for (String l : text.split("\n", -1)) {
+            String s = l.trim();
+            if (s.isEmpty() || s.startsWith("#")) {
+                out.append(l).append('\n');
+            } else if (s.startsWith("+.") || s.startsWith(".")) {
+                out.append(s).append('\n');
+            } else {
+                out.append("+.").append(s).append('\n');
+            }
+        }
+        return out.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void normalizeAntiFile() {
+        try {
+            RuleInfo r = findRule("anti");
+            if (r == null || !r.file.exists()) return;
+            byte[] data = new byte[(int) r.file.length()];
+            try (FileInputStream in = new FileInputStream(r.file)) {
+                int pos = 0;
+                while (pos < data.length) {
+                    int n = in.read(data, pos, data.length - pos);
+                    if (n < 0) break;
+                    pos += n;
+                }
+            }
+            byte[] normalized = normalizeAntiData(data);
+            if (normalized != data) {
+                try (FileOutputStream out = new FileOutputStream(r.file)) { out.write(normalized); }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private byte[] httpGet(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(60000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 DSH-AdBlock");
+            int code = c.getResponseCode();
+            if (code != 200) return null;
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[1 << 15];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                return out.toByteArray();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return null;
+    }
+
+    private boolean validate(String id, byte[] bytes) {
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        if ("awa".equals(id)) {
+            int count = 0;
+            for (String l : text.split("\n")) if (l.trim().startsWith("- DOMAIN,")) count++;
+            return text.contains("payload:") && count >= 100;
+        }
+        if ("anti".equals(id)) {
+            int count = 0;
+            for (String l : text.split("\n")) {
+                String s = l.trim();
+                if (!s.isEmpty() && !s.startsWith("#")) count++;
+            }
+            return count >= 1000 && !text.toLowerCase(Locale.ROOT).contains("<html");
+        }
+        int plus = 0, v2 = 0;
+        for (String l : text.split("\n")) {
+            if (l.startsWith("+.")) plus++;
+            if (l.startsWith("domain:") || l.startsWith("full:")) v2++;
+        }
+        return plus >= 50 || v2 >= 50;
+    }
+
+    private void stopCoreQuiet() {
+        try { RootShell.run(stopScript()); Thread.sleep(300); } catch (Throwable ignored) {}
+        running = false;
+        rootIface = "";
+    }
+
+    private void startCoreQuiet() {
+        try {
+            ensureBinary();
+            if (!logFile.exists()) logFile.createNewFile();
+            String iface = iface();
+            if (iface.isEmpty()) return;
+            rootIface = iface;
+            writeConfig(iface);
+            RootShell.run(startScript(iface));
+            Thread.sleep(700);
+            checkCore();
+        } catch (Throwable ignored) {}
+    }
+
+    private void syncLog() {
+        if (syncing) return;
+        syncing = true;
+        try {
+            if (!logFile.exists()) return;
+            long len = logFile.length();
+            if (len < logOffset) {
+                logOffset = 0;
+                prefs.edit().putLong("log_offset", logOffset).apply();
+            }
+            if (len <= logOffset) return;
+            RandomAccessFile raf = new RandomAccessFile(logFile, "r");
+            try {
+                raf.seek(logOffset);
+                int available = (int) Math.min(len - logOffset, 4 * 1024 * 1024);
+                byte[] buf = new byte[available];
+                int read = raf.read(buf);
+                if (read <= 0) return;
+                int lastNl = -1;
+                for (int i = read - 1; i >= 0; i--) if (buf[i] == '\n') { lastNl = i; break; }
+                if (lastNl < 0) return;
+                String text = new String(buf, 0, lastNl + 1, StandardCharsets.UTF_8);
+                List<StatsStore.Event> events = new ArrayList<StatsStore.Event>();
+                for (String line : text.split("\n")) {
+                    Matcher m = logPattern.matcher(line);
+                    if (!m.find()) continue;
+                    long ts = System.currentTimeMillis();
+                    try {
+                        ts = OffsetDateTime.parse(m.group(1)).toInstant().toEpochMilli();
+                    } catch (Throwable ignored) {}
+                    String domain = m.group(2).toLowerCase(Locale.ROOT);
+                    events.add(new StatsStore.Event(ts, domain, m.group(3)));
+                }
+                stats.addEvents(events);
+                lastCollected = System.currentTimeMillis();
+                prefs.edit().putLong("last_collected", lastCollected).apply();
+                logOffset += lastNl + 1;
+                prefs.edit().putLong("log_offset", logOffset).apply();
+            } finally {
+                raf.close();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            syncing = false;
+        }
+    }
+
+    String getStateJson() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("version", appVersion());
+            root.put("running", running);
+            root.put("busy", busy);
+            root.put("busyText", busyText);
+            root.put("updating", updating);
+            root.put("error", error);
+            root.put("coreVersion", coreVersion);
+            root.put("ruleLogs", stats.recentLogsJson("rule", 8));
+            root.put("lastCollected", formatTime(lastCollected));
+            root.put("lastReset", formatTime(prefs.getLong("stats_reset_at", 0L)));
+            root.put("autoUpdate", isAutoUpdateEnabled());
+            root.put("hideRecents", isHideRecents());
+            root.put("keepAlive", isKeepAlive());
+            root.put("batteryUnrestricted", isBatteryUnrestricted());
+            root.put("mode", mode());
+            root.put("rootAvailable", rootAvailable);
+            root.put("rootChecked", rootChecked);
+
+            JSONObject theme = new JSONObject();
+            theme.put("mode", themeMode());
+            theme.put("amoled", prefs.getBoolean("theme_amoled", false));
+            theme.put("accent", themeAccent());
+            theme.put("systemDark", systemDark());
+            theme.put("systemAccent", systemAccentHex());
+            root.put("theme", theme);
+
+            JSONArray arr = new JSONArray();
+            for (RuleInfo r : rules) {
+                JSONObject o = new JSONObject();
+                o.put("id", r.id);
+                o.put("name", r.name);
+                o.put("version", r.version);
+                o.put("updated", r.updated);
+                o.put("fetched", r.fetched);
+                o.put("status", r.status);
+                o.put("error", r.error);
+                o.put("count", r.count);
+                arr.put(o);
+            }
+            root.put("rules", arr);
+            root.put("stats", stats.summaryJson());
+            return root.toString();
+        } catch (Throwable t) {
+            return "{\"error\":\"state: " + t.toString().replace("\"", "'") + "\"}";
+        }
+    }
+
+    private String appVersion() {
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return info.versionName == null ? "" : info.versionName;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    String getLogsJson(String kind, int limit) {
+        try {
+            return stats.recentLogsJson(kind, limit).toString();
+        } catch (Throwable t) {
+            return "[]";
+        }
+    }
+
+    String getHistoryJson(String range) {
+        try {
+            return stats.historyJson(range).toString();
+        } catch (Throwable t) {
+            return "{}";
+        }
+    }
+}

@@ -1,0 +1,344 @@
+package com.xxinyyy.adblocker;
+
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.Manifest;
+import android.view.View;
+import android.view.WindowInsetsController;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import java.util.List;
+
+public class MainActivity extends Activity {
+    private static final int REQUEST_VPN = 1001;
+    private WebView webView;
+    private AdBlockEngine engine;
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(Color.parseColor("#0E1512"));
+        getWindow().setNavigationBarColor(Color.parseColor("#0E1512"));
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+
+        engine = AdBlockEngine.get(this);
+        engine.ensureAutoUpdateScheduled();
+        if (engine.isKeepAlive()) startKeepAlive();
+        applyRecentsPreference();
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0E1512"));
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
+        s.setTextZoom(100);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        webView.setWebViewClient(new WebViewClient());
+        webView.addJavascriptInterface(new Bridge(), "AndroidApp");
+        setContentView(webView);
+        webView.loadUrl("file:///android_asset/ui/index.html");
+    }
+
+    @Override protected void onDestroy() {
+        if (webView != null) {
+            webView.removeJavascriptInterface("AndroidApp");
+            webView.destroy();
+        }
+        super.onDestroy();
+    }
+
+    @Override protected void onPause() {
+        super.onPause();
+        applyRecentsPreference();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (engine != null && engine.mode().isEmpty() && !engine.isRootAvailable()) {
+            new Thread(new Runnable() {
+                @Override public void run() { engine.refreshRootAvailability(); }
+            }).start();
+        }
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        applyRecentsPreference();
+    }
+
+    private void applyRecentsPreference() {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return;
+            List<ActivityManager.AppTask> tasks = am.getAppTasks();
+            if (tasks == null) return;
+            boolean hide = engine != null && engine.isHideRecents();
+            for (ActivityManager.AppTask task : tasks) {
+                task.setExcludeFromRecents(hide);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void startKeepAlive() {
+        try {
+            startForegroundService(new Intent(this, KeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void stopKeepAlive() {
+        try {
+            stopService(new Intent(this, KeepAliveService.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1002);
+        }
+    }
+
+    private void startVpnFlow() {
+        if (!engine.isVpnMode()) return;
+        prepareVpnAndStart();
+    }
+
+    private void prepareVpnAndStart() {
+        if (!engine.isVpnMode()) return;
+        try {
+            Intent consent = VpnService.prepare(this);
+            if (consent != null) {
+                startActivityForResult(consent, REQUEST_VPN);
+                return;
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法请求 VPN 授权", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        startTunnelService();
+    }
+
+    private void startTunnelService() {
+        try {
+            engine.clearVpnError();
+            startForegroundService(new Intent(this, TunnelVpnService.class));
+        } catch (Throwable t) {
+            engine.reportVpnError("无法启动隧道服务");
+        }
+    }
+
+    private void stopTunnelService() {
+        try {
+            Intent stop = new Intent(this, TunnelVpnService.class);
+            stop.setAction(TunnelVpnService.ACTION_STOP);
+            startService(stop);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void openBatteryUnrestrictedSettings() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                Toast.makeText(this, "已忽略电池优化", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable ignored) {
+                Toast.makeText(this, "无法打开电池优化设置", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 1002 && grantResults.length > 0
+                && grantResults[0] != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "未授予通知权限，后台锁定通知不会显示", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_VPN) {
+            if (resultCode == RESULT_OK) {
+                startTunnelService();
+            } else {
+                Toast.makeText(this, "未授权 VPN，隧道模式无法开启", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private class Bridge {
+        @JavascriptInterface public String getState() {
+            return engine.getStateJson();
+        }
+        @JavascriptInterface public String setEnabled(boolean enabled) {
+            if (engine.isVpnMode()) {
+                if (enabled) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { startVpnFlow(); }
+                    });
+                } else {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { stopTunnelService(); }
+                    });
+                }
+                return "{}";
+            }
+            engine.setEnabled(enabled);
+            return "{}";
+        }
+        @JavascriptInterface public String setMode(String mode) {
+            String result = engine.setMode(mode);
+            if ("no_root".equals(result)) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        Toast.makeText(MainActivity.this, "未检测到 Root 权限，请在 KernelSU 中授权后重新检测", Toast.LENGTH_LONG).show();
+                    }
+                });
+            } else if ("running".equals(result)) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        Toast.makeText(MainActivity.this, "请先关闭拦截，再切换运行模式", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } else if ("legacy".equals(result)) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        Toast.makeText(MainActivity.this, "检测到旧版核心仍在运行，请重启手机后再试", Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+            return result;
+        }
+        @JavascriptInterface public String refreshRootCheck() {
+            new Thread(new Runnable() {
+                @Override public void run() { engine.refreshRootAvailability(); }
+            }).start();
+            return "{}";
+        }
+        @JavascriptInterface public String updateRules(String target) {
+            engine.updateRules(target);
+            return "{}";
+        }
+        @JavascriptInterface public String clearStats() {
+            engine.clearStats();
+            return "{}";
+        }
+        @JavascriptInterface public String clearLogs(String kind) {
+            engine.clearLogs(kind);
+            return "{}";
+        }
+        @JavascriptInterface public String setAutoUpdate(boolean enabled) {
+            engine.setAutoUpdate(enabled);
+            return "{}";
+        }
+        @JavascriptInterface public String setThemeMode(String mode) {
+            engine.setThemeMode(mode);
+            return "{}";
+        }
+        @JavascriptInterface public String setAmoled(boolean on) {
+            engine.setAmoled(on);
+            return "{}";
+        }
+        @JavascriptInterface public String setAccent(String accent) {
+            engine.setAccent(accent);
+            return "{}";
+        }
+        @JavascriptInterface public String getLogs(String kind, int limit) {
+            return engine.getLogsJson(kind, limit);
+        }
+        @JavascriptInterface public String getHistory(String range) {
+            return engine.getHistoryJson(range);
+        }
+        @JavascriptInterface public String setHideRecents(final boolean enabled) {
+            engine.setHideRecents(enabled);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    applyRecentsPreference();
+                    Toast.makeText(MainActivity.this, enabled ? "后台隐藏已开启" : "后台隐藏已关闭", Toast.LENGTH_SHORT).show();
+                }
+            });
+            return "{}";
+        }
+        @JavascriptInterface public String setKeepAlive(final boolean enabled) {
+            engine.setKeepAlive(enabled);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (enabled) {
+                        requestNotificationPermissionIfNeeded();
+                        startKeepAlive();
+                        Toast.makeText(MainActivity.this, "后台锁定已开启", Toast.LENGTH_SHORT).show();
+                    } else {
+                        stopKeepAlive();
+                        Toast.makeText(MainActivity.this, "后台锁定已关闭", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+            return "{}";
+        }
+        @JavascriptInterface public String requestBatteryUnrestricted() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { openBatteryUnrestrictedSettings(); }
+            });
+            return "{}";
+        }
+        @JavascriptInterface public void setSystemBars(final String bg, final String nav, final boolean lightIcons) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        int bgColor = Color.parseColor(bg);
+                        int navColor = Color.parseColor(nav);
+                        getWindow().setStatusBarColor(bgColor);
+                        getWindow().setNavigationBarColor(navColor);
+                        getWindow().setBackgroundDrawable(new ColorDrawable(bgColor));
+                        if (webView != null) webView.setBackgroundColor(bgColor);
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            WindowInsetsController controller = getWindow().getInsetsController();
+                            if (controller != null) {
+                                int appearance = lightIcons
+                                        ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                                        : 0;
+                                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                                controller.setSystemBarsAppearance(appearance, mask);
+                            }
+                        } else {
+                            getWindow().getDecorView().setSystemUiVisibility(lightIcons
+                                    ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                                    : 0);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }
+    }
+}
