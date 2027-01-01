@@ -110,7 +110,10 @@ final class RuleLogic {
                     || h.equals("cdn.jsdelivr.net");
         }
         if ("xbg".equals(id)) {
-            return h.equals("bufanche.com");
+            // bufanche.com plus this project's own repo mirror hosts.
+            return h.equals("bufanche.com")
+                    || h.equals("raw.githubusercontent.com")
+                    || h.equals("cdn.jsdelivr.net");
         }
         return false;
     }

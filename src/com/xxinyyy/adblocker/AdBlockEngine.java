@@ -72,7 +72,12 @@ class AdBlockEngine {
     };
     private static final String[] XBG_URLS = {
         "https://bufanche.com/xiaobaogao/rules/clash.txt",
-        "https://bufanche.com/xiaobaogao/rules/v2ray.txt"
+        "https://bufanche.com/xiaobaogao/rules/v2ray.txt",
+        // Mirror in this project's own repo (refreshed daily by
+        // .github/workflows/mirror-xbg.yml) for networks where
+        // bufanche.com is unreachable.
+        "https://raw.githubusercontent.com/xxinyyy2014/XXINYYY-ADBlocker/main/rules-mirror/xbg-clash.txt",
+        "https://cdn.jsdelivr.net/gh/xxinyyy2014/XXINYYY-ADBlocker@main/rules-mirror/xbg-clash.txt"
     };
 
     static class RuleInfo {
@@ -127,6 +132,11 @@ class AdBlockEngine {
     // Attribution for merged-provider hits, rebuilt whenever merged rules
     // are regenerated (init/update/rollback); null until first merge.
     private volatile RuleLogic.AttributionIndex attributionIndex;
+    // Diagnostics for the most recent httpGet call (update thread only):
+    // a short human-readable failure reason for the rule log, and whether
+    // the failure looked transient (worth one retry).
+    private String lastDownloadError = "";
+    private boolean lastDownloadTransient;
     private long logOffset;
     private boolean syncing;
     private static AdBlockEngine shared;
@@ -1295,8 +1305,8 @@ class AdBlockEngine {
                 result = "已是最新";
                 detail = "云端与本地一致，已跳过";
             } else {
-                result = "失败 - " + (r.error.isEmpty() ? "未知错误" : r.error);
-                detail = "已保留旧规则";
+                result = "失败";
+                detail = r.error.isEmpty() ? "未知错误，已保留旧规则" : r.error;
             }
             stats.addLog("rule", r.name, detail, r.lastUrl, result);
         } catch (Throwable ignored) {
@@ -1310,17 +1320,31 @@ class AdBlockEngine {
 
     private String updateOne(RuleInfo r, String[] urls, String id) {
         if (r == null) return OUTCOME_FAILED;
+        List<String> failures = new ArrayList<String>();
         for (String u : urls) {
             r.lastUrl = u;
+            String label = u.substring(u.lastIndexOf('/') + 1);
             try {
                 byte[] data = httpGet(id, u);
-                if (data == null || data.length == 0) continue;
-                if (!validate(id, data)) continue;
+                if (data == null || data.length == 0) {
+                    failures.add(label + "：" + (lastDownloadError.isEmpty()
+                            ? "下载失败" : lastDownloadError));
+                    continue;
+                }
+                String invalid = validateError(id, data);
+                if (invalid != null) {
+                    failures.add(label + "：" + invalid);
+                    continue;
+                }
                 if ("anti".equals(id)) data = normalizeAntiData(data);
                 if ("xbg".equals(id)) data = RuleLogic.normalizeXbgData(data);
                 // Reject a rule set that shrank drastically: that is a
                 // truncated or hijacked mirror, not a legitimate update.
-                if (!RuleLogic.acceptableCount(RuleLogic.countData(id, data), countRules(r))) {
+                int newCount = RuleLogic.countData(id, data);
+                int oldCount = countRules(r);
+                if (!RuleLogic.acceptableCount(newCount, oldCount)) {
+                    failures.add(label + "：条数异常缩水（新 " + newCount
+                            + " / 旧 " + oldCount + "）");
                     continue;
                 }
                 byte[] old = r.file.exists() ? readBytes(r.file) : null;
@@ -1347,11 +1371,13 @@ class AdBlockEngine {
                 prefs.edit().putLong("fetched_" + id, System.currentTimeMillis())
                         .putString("status_" + id, "ok").putString("error_" + id, "").apply();
                 return same ? OUTCOME_LATEST : OUTCOME_UPDATED;
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                failures.add(label + "：" + describeError(t));
             }
         }
         r.status = "fail";
-        r.error = "下载或校验失败，已保留旧文件";
+        r.error = failures.isEmpty() ? "下载或校验失败，已保留旧文件"
+                : "已保留旧文件（" + joinFailures(failures) + "）";
         prefs.edit().putString("status_" + id, "fail").putString("error_" + id, r.error).apply();
         return OUTCOME_FAILED;
     }
@@ -1423,56 +1449,140 @@ class AdBlockEngine {
      * TLS certificate/hostname verification (no custom trust managers).
      */
     private byte[] httpGet(String id, String url) {
+        byte[] data = httpGetOnce(id, url);
+        if (data == null && lastDownloadTransient) {
+            // One retry for transient IO failures (timeout, reset, DNS
+            // hiccup). HTTP status / allowlist / size rejections are not
+            // retried: repeating them would not change the answer.
+            try { Thread.sleep(800); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+            data = httpGetOnce(id, url);
+        }
+        return data;
+    }
+
+    private byte[] httpGetOnce(String id, String url) {
         int maxBytes = RuleLogic.maxBytesFor(id);
+        lastDownloadError = "";
+        lastDownloadTransient = false;
         String current = url;
         for (int hop = 0; hop <= 3; hop++) {
             HttpURLConnection c = null;
             try {
                 URL u = new URL(current);
-                if (!"https".equalsIgnoreCase(u.getProtocol())
-                        || !RuleLogic.isAllowedRuleHost(id, u.getHost())) {
+                if (!"https".equalsIgnoreCase(u.getProtocol())) {
+                    lastDownloadError = "拒绝非 https 地址";
+                    return null;
+                }
+                if (!RuleLogic.isAllowedRuleHost(id, u.getHost())) {
+                    lastDownloadError = "域名不在白名单：" + u.getHost();
                     return null;
                 }
                 c = (HttpURLConnection) u.openConnection();
                 c.setInstanceFollowRedirects(false);
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(60000);
-                c.setRequestProperty("User-Agent", "Mozilla/5.0 DSH-AdBlock");
+                // Conventional browser-like headers: some rule hosts sit
+                // behind Cloudflare bot checks that reject bare library
+                // user agents. Identity encoding avoids compression
+                // quirks on small text payloads.
+                c.setRequestProperty("User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                                + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
+                                + "Safari/537.36 DSH-AdBlock/1.5.5");
+                c.setRequestProperty("Accept", "text/plain,*/*");
+                c.setRequestProperty("Accept-Encoding", "identity");
+                c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400) {
                     String location = c.getHeaderField("Location");
-                    if (location == null || location.isEmpty() || hop == 3) return null;
+                    if (location == null || location.isEmpty()) {
+                        lastDownloadError = "重定向缺少 Location（HTTP " + code + "）";
+                        return null;
+                    }
+                    if (hop == 3) {
+                        lastDownloadError = "重定向次数过多（HTTP " + code + "）";
+                        return null;
+                    }
                     current = new URL(u, location).toString();
                     continue;
                 }
-                if (code != 200) return null;
-                if (c.getContentLengthLong() > maxBytes) return null;
+                if (code != 200) {
+                    lastDownloadError = "HTTP " + code;
+                    lastDownloadTransient = code >= 500;
+                    return null;
+                }
+                if (c.getContentLengthLong() > maxBytes) {
+                    lastDownloadError = "文件过大（" + c.getContentLengthLong()
+                            + " 字节，上限 " + maxBytes + "）";
+                    return null;
+                }
                 try (InputStream in = c.getInputStream()) {
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
                     byte[] buf = new byte[1 << 15];
                     int n;
                     while ((n = in.read(buf)) > 0) {
-                        if (out.size() + n > maxBytes) return null;
+                        if (out.size() + n > maxBytes) {
+                            lastDownloadError = "文件过大（超过上限 " + maxBytes + " 字节）";
+                            return null;
+                        }
                         out.write(buf, 0, n);
+                    }
+                    if (out.size() == 0) {
+                        lastDownloadError = "返回内容为空";
+                        lastDownloadTransient = true;
+                        return null;
                     }
                     return out.toByteArray();
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                lastDownloadError = describeError(t);
+                lastDownloadTransient = t instanceof java.io.IOException;
                 return null;
             } finally {
                 if (c != null) c.disconnect();
             }
         }
+        lastDownloadError = "重定向次数过多";
         return null;
     }
 
+    /** Short "ExceptionClass: message" for logs; never includes payloads. */
+    private static String describeError(Throwable t) {
+        String msg = t.getMessage();
+        if (msg == null) msg = "";
+        msg = msg.replaceAll("\\s+", " ").trim();
+        if (msg.length() > 120) msg = msg.substring(0, 120) + "…";
+        return t.getClass().getSimpleName() + (msg.isEmpty() ? "" : "：" + msg);
+    }
+
+    private static String joinFailures(List<String> failures) {
+        StringBuilder out = new StringBuilder();
+        for (String f : failures) {
+            if (out.length() > 0) out.append("；");
+            out.append(f);
+        }
+        return out.toString();
+    }
+
     private boolean validate(String id, byte[] bytes) {
-        if (RuleLogic.looksLikeHtml(bytes)) return false;
+        return validateError(id, bytes) == null;
+    }
+
+    /** Null when the payload is acceptable, else a short Chinese reason. */
+    private String validateError(String id, byte[] bytes) {
+        if (RuleLogic.looksLikeHtml(bytes)) {
+            return "返回内容像 HTML 拦截页（" + bytes.length + " 字节）";
+        }
         String text = new String(bytes, StandardCharsets.UTF_8);
         if ("awa".equals(id)) {
             int count = 0;
             for (String l : text.split("\n")) if (l.trim().startsWith("- DOMAIN,")) count++;
-            return text.contains("payload:") && count >= 500;
+            if (!text.contains("payload:")) return "校验失败：缺少 payload（" + bytes.length + " 字节）";
+            if (count < 500) return "校验失败：DOMAIN 条数 " + count + " < 500";
+            return null;
         }
         if ("anti".equals(id)) {
             int count = 0;
@@ -1480,14 +1590,21 @@ class AdBlockEngine {
                 String s = l.trim();
                 if (!s.isEmpty() && !s.startsWith("#")) count++;
             }
-            return count >= 50000 && !text.toLowerCase(Locale.ROOT).contains("<html");
+            if (text.toLowerCase(Locale.ROOT).contains("<html")) {
+                return "返回内容像 HTML 拦截页（" + bytes.length + " 字节）";
+            }
+            if (count < 50000) return "校验失败：条数 " + count + " < 50000";
+            return null;
         }
         int plus = 0, v2 = 0;
         for (String l : text.split("\n")) {
             if (l.startsWith("+.")) plus++;
             if (l.startsWith("domain:") || l.startsWith("full:")) v2++;
         }
-        return plus + v2 >= 150;
+        if (plus + v2 < 150) {
+            return "校验失败：有效条数 " + (plus + v2) + " < 150（" + bytes.length + " 字节）";
+        }
+        return null;
     }
 
     private void stopCoreQuiet() {

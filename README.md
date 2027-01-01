@@ -21,7 +21,7 @@
   - [AWAvenue Ads Rule](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)
   - [anti-AD](https://github.com/privacy-protection-tools/anti-AD)
   - [小报告](https://bufanche.com/tools/xiaobaogao/)
-- 每日自动更新规则（也可手动更新），更新失败保留本地规则。三路规则源重叠较多，本地会合并去重为单个规则集再交给内核加载，界面总规则数为去重后数量。按规则统计的归属与合并前一致：同一域名多路都能命中时，按 AWAvenue > anti-AD > 小报告 的优先顺序计入。
+- 每日自动更新规则（也可手动更新），更新失败保留本地规则。小报告源站不可达时会自动改用本仓库 `rules-mirror/` 中的镜像（GitHub Actions 每日同步）。三路规则源重叠较多，本地会合并去重为单个规则集再交给内核加载，界面总规则数为去重后数量。按规则统计的归属与合并前一致：同一域名多路都能命中时，按 AWAvenue > anti-AD > 小报告 的优先顺序计入。
 - 今日 / 本周 / 累计拦截统计、最近拦截、按规则统计和运行日志。
 - 浅色 / 深色主题与多种主题色。
 - 后台隐藏、常驻通知保活、电池优化不受限入口。

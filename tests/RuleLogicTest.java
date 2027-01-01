@@ -60,6 +60,9 @@ public class RuleLogicTest {
         check("host anti gcore rejected", !RuleLogic.isAllowedRuleHost("anti", "gcore.jsdelivr.net"));
         check("host xbg ok", RuleLogic.isAllowedRuleHost("xbg", "bufanche.com"));
         check("host xbg subdomain rejected", !RuleLogic.isAllowedRuleHost("xbg", "evil.bufanche.com"));
+        check("host xbg mirror raw ok", RuleLogic.isAllowedRuleHost("xbg", "raw.githubusercontent.com"));
+        check("host xbg mirror jsdelivr ok", RuleLogic.isAllowedRuleHost("xbg", "cdn.jsdelivr.net"));
+        check("host xbg other rejected", !RuleLogic.isAllowedRuleHost("xbg", "anti-ad.net"));
         check("host case-insensitive", RuleLogic.isAllowedRuleHost("anti", "Anti-AD.net"));
         check("host null rejected", !RuleLogic.isAllowedRuleHost("anti", null));
         check("host unknown id rejected", !RuleLogic.isAllowedRuleHost("nope", "anti-ad.net"));
