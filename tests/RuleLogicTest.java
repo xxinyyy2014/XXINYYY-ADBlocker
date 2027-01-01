@@ -79,11 +79,11 @@ public class RuleLogicTest {
                 + "  - DOMAIN-KEYWORD,ignored\n"
                 + "  - DOMAIN,not a domain\n";
         String anti = "# header\n+.shared.example.com\n+.anti-only.example.com\nplain-anti.example.com\n";
-        String xbg = "# 清单\ndomain:shared.example.com\nfull:exact.example.com\nfull:xbg-only.example.com\n+.covered.example.com\n";
+        String xbg2 = "# 清单\ndomain:shared.example.com\nfull:exact.example.com\nfull:xbg-only.example.com\n+.covered.example.com\n";
         RuleLogic.MergedRules merged = RuleLogic.mergeRules(
                 awa.getBytes(StandardCharsets.UTF_8),
                 anti.getBytes(StandardCharsets.UTF_8),
-                xbg.getBytes(StandardCharsets.UTF_8));
+                xbg2.getBytes(StandardCharsets.UTF_8));
         String mergedText = new String(merged.domainData, StandardCharsets.UTF_8);
         check("merge dedups overlap across sources",
                 mergedText.indexOf("+.shared.example.com") == mergedText.lastIndexOf("+.shared.example.com"));

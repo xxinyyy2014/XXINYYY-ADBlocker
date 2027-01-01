@@ -1466,7 +1466,7 @@ class AdBlockEngine {
         return null;
     }
 
-    private boolean validate    private boolean validate(String id, byte[] bytes) {
+    private boolean validate(String id, byte[] bytes) {
         if (RuleLogic.looksLikeHtml(bytes)) return false;
         String text = new String(bytes, StandardCharsets.UTF_8);
         if ("awa".equals(id)) {
