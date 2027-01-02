@@ -1887,7 +1887,7 @@ class AdBlockEngine {
                 c.setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
                                 + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
-                                + "Safari/537.36 DSH-AdBlock/2.1.3");
+                                + "Safari/537.36 DSH-AdBlock/2.1.4");
                 c.setRequestProperty("Accept", "text/plain,*/*");
                 c.setRequestProperty("Accept-Encoding", "identity");
                 c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");

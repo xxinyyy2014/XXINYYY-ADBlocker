@@ -29,9 +29,9 @@ class StatsStore {
     }
 
     private static final long DAY = 24L * 60L * 60L * 1000L;
-    private static final int BLOCK_LOG_DAYS = 7;
+    private static final int BLOCK_LOG_DAYS = 3;
     private static final int APP_LOG_DAYS = 30;
-    private static final int BLOCK_LOG_LIMIT = 20000;
+    private static final int BLOCK_LOG_LIMIT = 50000;
     private static final int APP_LOG_LIMIT = 2000;
 
     private final Helper helper;
@@ -44,7 +44,13 @@ class StatsStore {
 
     StatsStore(Context context) {
         helper = new Helper(context.getApplicationContext());
-        try { maybePrune(helper.getWritableDatabase()); } catch (Throwable ignored) {}
+        try {
+            SQLiteDatabase db = helper.getWritableDatabase();
+            // Existing installs predate this index; create it once here
+            // (IF NOT EXISTS makes repeat calls cheap no-ops).
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_kind_ts ON logs(kind, ts)");
+            maybePrune(db);
+        } catch (Throwable ignored) {}
     }
 
     void setLogsEnabled(boolean enabled) {
@@ -68,6 +74,7 @@ class StatsStore {
             db.execSQL("CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL, url TEXT NOT NULL, result TEXT NOT NULL)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_kind ON logs(kind, id)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_logs_kind_ts ON logs(kind, ts)");
         }
     }
 
@@ -121,11 +128,37 @@ class StatsStore {
         if (now - lastPrune < 60000L) return;
         lastPrune = now;
         try {
-            db.delete("logs", "kind = ? AND ts < ?", new String[]{"block", String.valueOf(now - BLOCK_LOG_DAYS * DAY)});
-            db.delete("logs", "kind = ? AND id NOT IN (SELECT id FROM logs WHERE kind = ? ORDER BY id DESC LIMIT " + BLOCK_LOG_LIMIT + ")", new String[]{"block", "block"});
-            db.delete("logs", "kind IN ('app','rule') AND ts < ?", new String[]{String.valueOf(now - APP_LOG_DAYS * DAY)});
-            db.delete("logs", "kind IN ('app','rule') AND id NOT IN (SELECT id FROM logs WHERE kind IN ('app','rule') ORDER BY id DESC LIMIT " + APP_LOG_LIMIT + ")", new String[]{});
+            db.beginTransaction();
+            try {
+                db.delete("logs", "kind = ? AND ts < ?", new String[]{"block", String.valueOf(now - BLOCK_LOG_DAYS * DAY)});
+                pruneToLimit(db, "kind = ?", new String[]{"block"}, BLOCK_LOG_LIMIT);
+                db.delete("logs", "kind IN ('app','rule') AND ts < ?", new String[]{String.valueOf(now - APP_LOG_DAYS * DAY)});
+                pruneToLimit(db, "kind IN ('app','rule')", new String[]{}, APP_LOG_LIMIT);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Keep only the newest {@code limit} rows matching {@code where}.
+     * Finds the id of the oldest row to keep via the (kind, id) index
+     * (one index walk, no materialized NOT IN list over 50k rows),
+     * then batch-deletes everything older in a single statement.
+     */
+    private void pruneToLimit(SQLiteDatabase db, String where, String[] args, int limit) {
+        Cursor c = db.rawQuery(
+                "SELECT id FROM logs WHERE " + where + " ORDER BY id DESC LIMIT 1 OFFSET " + (limit - 1), args);
+        long keepFromId;
+        try {
+            if (!c.moveToFirst()) return;
+            keepFromId = c.getLong(0);
+        } finally { c.close(); }
+        String[] delArgs = new String[args.length + 1];
+        System.arraycopy(args, 0, delArgs, 0, args.length);
+        delArgs[args.length] = String.valueOf(keepFromId);
+        db.delete("logs", where + " AND id < ?", delArgs);
     }
 
     synchronized void clear() {

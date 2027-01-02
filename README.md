@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.1.3-blue)
+![Version](https://img.shields.io/badge/Version-2.1.4-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,10 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.1.4
+
+- 拦截日志扩容：保留 3 天、最多 50,000 条（此前 7 天 20,000 条），适应每日数万条拦截量且避免界面卡顿；日志修剪改为阈值批量删除并补索引，界面仍只加载最近 300 条。
 
 ### 2.1.3
 
