@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.1.2-blue)
+![Version](https://img.shields.io/badge/Version-2.1.3-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,10 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.1.3
+
+- 设置中「电池不受限」改为与其他选项一致的开关样式，开关状态反映系统实际的电池优化豁免状态，点击跳转系统设置修改；描述改为「允许后台运行，避免系统清理导致拦截失效」。
 
 ### 2.1.2
 

@@ -308,9 +308,11 @@
           <div class="setting-row">
             <div>
               <div>电池不受限</div>
-              <div class="setting-desc" id="batteryDesc">请求忽略电池优化</div>
+              <div class="setting-desc" id="batteryDesc">允许后台运行，避免系统清理导致拦截失效</div>
             </div>
-            <button class="btn tonal small" id="batteryButton" type="button">去授权</button>
+            <button class="small-switch" id="batterySwitch" type="button" role="switch" aria-checked="false" aria-label="电池不受限">
+              <span></span>
+            </button>
           </div>
         </div>
         <button class="card settings-about" id="openAbout" type="button">

@@ -266,7 +266,9 @@ public class MainActivity extends Activity {
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                Toast.makeText(this, "已忽略电池优化", Toast.LENGTH_SHORT).show();
+                // Already exempt: exemption cannot be revoked programmatically,
+                // so open the system list where the user can change it.
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
                 return;
             }
             Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,

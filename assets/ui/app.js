@@ -480,10 +480,9 @@
     keepTodaySwitch.disabled = !state.keepAlive;
     keepTodaySwitch.classList.toggle('on', !!state.keepAliveShowToday);
     keepTodaySwitch.setAttribute('aria-checked', state.keepAliveShowToday ? 'true' : 'false');
-    var batteryButton = $('batteryButton');
-    batteryButton.textContent = state.batteryUnrestricted ? '已不受限' : '去授权';
-    batteryButton.disabled = !!state.batteryUnrestricted;
-    $('batteryDesc').textContent = state.batteryUnrestricted ? '已忽略电池优化' : '请求忽略电池优化';
+    var batterySwitch = $('batterySwitch');
+    batterySwitch.classList.toggle('on', !!state.batteryUnrestricted);
+    batterySwitch.setAttribute('aria-checked', state.batteryUnrestricted ? 'true' : 'false');
 
     var modeLabels = { root: 'Root 模式', vpn: '隧道模式' };
     $('modeLabel').textContent = state.mode ? modeLabels[state.mode] : '未选择';
@@ -1073,7 +1072,7 @@
     $('hideRecentsSwitch').addEventListener('click', toggleHideRecents);
     $('keepAliveSwitch').addEventListener('click', toggleKeepAlive);
     $('keepAliveTodaySwitch').addEventListener('click', toggleKeepAliveToday);
-    $('batteryButton').addEventListener('click', requestBatteryUnrestricted);
+    $('batterySwitch').addEventListener('click', requestBatteryUnrestricted);
     $('modeVpnButton').addEventListener('click', function () { chooseMode('vpn'); });
     $('modeRootButton').addEventListener('click', function () { chooseMode('root'); });
     $('modeRecheck').addEventListener('click', recheckRoot);
