@@ -58,7 +58,7 @@ public class TunnelVpnService extends VpnService {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             io.execute(new Runnable() {
-                @Override public void run() { stopTunnel(true); }
+                @Override public void run() { stopTunnel(true, "用户/通知停止"); }
             });
             return START_NOT_STICKY;
         }
@@ -145,11 +145,11 @@ public class TunnelVpnService extends VpnService {
                 engine.addRunLog("隧道启动", "内核控制器已响应", "成功");
             } else {
                 engine.reportVpnError("隧道内核未启动，请查看日志");
-                stopTunnel(false);
+                stopTunnel(false, "控制器等待超时");
             }
         } catch (Throwable t) {
             engine.reportVpnError("隧道启动失败: " + shortMessage(t));
-            stopTunnel(false);
+            stopTunnel(false, "启动异常: " + shortMessage(t));
         } finally {
             starting = false;
         }
@@ -221,6 +221,7 @@ public class TunnelVpnService extends VpnService {
                     return;
                 }
                 if (intentionalStop || coreProcess != process || tunFd == null) return;
+                engine.addRunLog("隧道内核", "核心进程异常退出，开始恢复", "失败");
                 io.execute(new Runnable() {
                     @Override public void run() { recoverCore(); }
                 });
@@ -253,19 +254,30 @@ public class TunnelVpnService extends VpnService {
         }
         restartAttempts = 0;
         engine.reportVpnError("隧道内核多次异常退出，已自动关闭以恢复网络");
-        stopTunnel(false);
+        stopTunnel(false, "核心多次异常退出恢复失败");
     }
 
     private boolean waitForController() {
-        for (int i = 0; i < 30; i++) {
+        // Probe actively every 300ms for up to 15s. Reading only the
+        // cached running flag was the bug: the engine monitor checks
+        // every 15s while idle, so a healthy core could be declared
+        // dead and killed ~9s after start.
+        for (int i = 0; i < 50; i++) {
             if (tunFd == null) return false;
-            if (engine.isRunning()) return true;
+            if (engine.probeController()) return true;
+            Process process = coreProcess;
+            if (process != null && !process.isAlive()) {
+                engine.addRunLog("隧道内核", "等待控制器期间核心进程已退出", "失败");
+                return false;
+            }
             try { Thread.sleep(300); } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return engine.isRunning();
+                return engine.probeController();
             }
         }
-        return engine.isRunning();
+        engine.addRunLog("隧道内核", "15秒内控制器无响应，核心进程存活="
+                + (coreProcess != null && coreProcess.isAlive()), "失败");
+        return engine.probeController();
     }
 
     private void restartHelper() {
@@ -275,11 +287,11 @@ public class TunnelVpnService extends VpnService {
             launchHelper();
             if (!waitForController()) {
                 engine.reportVpnError("隧道内核未启动，请查看日志");
-                stopTunnel(false);
+                stopTunnel(false, "重启后控制器等待超时");
             }
         } catch (Throwable t) {
             engine.reportVpnError("隧道重启失败: " + shortMessage(t));
-            stopTunnel(false);
+            stopTunnel(false, "重启异常: " + shortMessage(t));
         }
     }
 
@@ -297,7 +309,8 @@ public class TunnelVpnService extends VpnService {
         }
     }
 
-    private void stopTunnel(boolean userInitiated) {
+    private void stopTunnel(boolean userInitiated, String reason) {
+        engine.addRunLog("隧道停止", reason + (userInitiated ? "（用户）" : ""), "信息");
         intentionalStop = true;
         if (userInitiated) engine.setDesiredRunning(false);
         killCore();
@@ -315,12 +328,13 @@ public class TunnelVpnService extends VpnService {
     @Override public void onRevoke() {
         engine.reportVpnError("VPN 权限已被系统撤销");
         io.execute(new Runnable() {
-            @Override public void run() { stopTunnel(false); }
+            @Override public void run() { stopTunnel(false, "系统撤销VPN权限"); }
         });
         super.onRevoke();
     }
 
     @Override public void onDestroy() {
+        try { engine.addRunLog("隧道停止", "服务 onDestroy", "信息"); } catch (Throwable ignored) {}
         if (active == this) active = null;
         intentionalStop = true;
         killCore();

@@ -1262,6 +1262,13 @@ class AdBlockEngine {
     }
 
     File prepareVpnConfig() throws Exception {
+        // Root core creates cache.db as root; tunnel core (app UID)
+        // then cannot open it. Drop an unwritable cache so fake-ip
+        // persistence works in tunnel mode too.
+        File cache = new File(files, "cache.db");
+        if (cache.exists() && !cache.canWrite()) {
+            if (cache.delete()) addRunLog("隧道启动", "已删除 Root 模式遗留的 cache.db", "信息");
+        }
         ensureRuleAssets();
         normalizeAntiFile();
         normalizeXbgFile();
@@ -1389,6 +1396,16 @@ class AdBlockEngine {
         if (s == null) return "";
         int i = s.indexOf('\n');
         return i >= 0 ? s.substring(0, i) : s;
+    }
+
+    /** Active controller probe; updates {@link #running}. Callers that
+     *  wait for startup MUST probe themselves instead of only reading
+     *  the cached flag: the monitor pass runs every 15s while idle, so
+     *  a 9s wait that only reads the flag can see zero checks and kill
+     *  a healthy tunnel core (OPPO tablet, 2027-01-02). */
+    boolean probeController() {
+        checkCore();
+        return running;
     }
 
     private void checkCore() {
