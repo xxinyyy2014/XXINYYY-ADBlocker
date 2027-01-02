@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-1.5.5-blue)
+![Version](https://img.shields.io/badge/Version-1.5.6-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -21,7 +21,7 @@
   - [AWAvenue Ads Rule](https://github.com/TG-Twilight/AWAvenue-Ads-Rule)
   - [anti-AD](https://github.com/privacy-protection-tools/anti-AD)
   - [小报告](https://bufanche.com/tools/xiaobaogao/)
-- 每日自动更新规则（也可手动更新），更新失败保留本地规则。
+- 每日自动更新规则（也可手动更新），更新失败保留本地规则。小报告源站不可达时会自动改用本仓库 `rules-mirror/` 中的镜像（GitHub Actions 每日同步）。三路规则源重叠较多，本地会合并去重为单个规则集再交给内核加载，界面总规则数为去重后数量。按规则统计的归属与合并前一致：同一域名多路都能命中时，按 AWAvenue > anti-AD > 小报告 的优先顺序计入。
 - 今日 / 本周 / 累计拦截统计、最近拦截、按规则统计和运行日志。
 - 浅色 / 深色主题与多种主题色。
 - 后台隐藏、常驻通知保活、电池优化不受限入口。
@@ -75,7 +75,8 @@
 
 - 没有账号系统、分析 SDK 或遥测上传。
 - 统计和日志只保存在本机应用私有数据目录。
-- 规则更新会向规则源地址发起 HTTPS 请求；应用本身不进行统计上传。
+- 规则更新会向规则源地址发起 HTTPS 请求；应用本身不进行统计上传。下载只允许各规则源的白名单域名（重定向每一跳都校验），并有分源大小上限（anti 8 MiB、AWA / 小报告各 1 MiB），防止 DNS 劫持或镜像被篡改时塞入伪造规则。
+- DNS 解析走 DoH 加密查询（主：DNSPod `doh.pub`，备：阿里 `dns.alidns.com`），不使用明文 DNS，避免本地网络 DNS 劫持污染解析结果；明文 IP（119.29.29.29 / 223.5.5.5）仅用于解析 DoH 服务器自身的域名，不回答用户查询。
 - 应用内 mihomo 控制接口只监听 `127.0.0.1:19090`，用于本地状态检测和模式迁移。
 
 ## 构建
@@ -138,6 +139,17 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 1.5.6
+
+- 核心自恢复：核心进程意外死亡时自动重启，失败则清理路由并通知，避免 TUN 黑洞断网；看门狗需连续失败并确认进程死亡才介入，避免误杀。
+- DNS 防劫持：核心 DNS 改走 DoH（DNSPod 为主、阿里为备），明文 DNS 仅作 DoH 域名引导。
+- 规则合并去重：三路规则本地合并为单个规则集加载，按规则统计归属与合并前一致。
+- 规则更新加固：分源下载上限、https 域名白名单、校验门槛、缩水拒绝与失败回滚；小报告源站不可达时自动使用仓库镜像。
+- 更新不再卡界面：每路规则 25 秒总预算、整体 60 秒上限，异步更新不锁开关，失败保留旧规则并记录原因。
+- Root 模式稳定性：网卡探测排除虚拟网卡，杀核心等待退出，停止时无条件清理残留路由。
+- 控制器密钥改为每安装随机生成，明文流量仅放行本机。
+- 修复内置小报告规则格式、vpnhelper fd 处理；新增开机恢复；降低轮询与统计查询功耗。
 
 ### 1.5.5
 

@@ -421,7 +421,7 @@
           '<span>本地同步时间 <b>' + esc(r.fetched || '—') + '</b></span>' +
         '</div>' +
         (r.error ? '<div class="source-error">' + esc(r.error) + '</div>' : '') +
-        '<div class="source-action"><button class="btn tonal small" type="button" data-target="' + esc(r.id) + '"' + (state && state.busy ? ' disabled' : '') + '>更新 ' + esc(r.name) + '</button></div>' +
+        '<div class="source-action"><button class="btn tonal small" type="button" data-target="' + esc(r.id) + '"' + (state && (state.busy || state.updating) ? ' disabled' : '') + '>更新 ' + esc(r.name) + '</button></div>' +
         '</div>';
     });
     el.innerHTML = html;
@@ -532,6 +532,9 @@
   }
 
   function sumRuleCount() {
+    // Engine reports the deduplicated union (+ IP-CIDR); the three
+    // sources overlap heavily, so summing per-source counts overstates.
+    if (Number(state.totalRuleCount) > 0) return Number(state.totalRuleCount);
     var total = 0;
     (state.rules || []).forEach(function (r) { total += Number(r.count) || 0; });
     return total;
@@ -617,6 +620,9 @@
     if (state.busy) {
       chip.className = 'status-chip busy';
       chipText.textContent = state.busyText || '处理中';
+    } else if (state.updating) {
+      chip.className = 'status-chip busy';
+      chipText.textContent = '正在更新规则';
     } else if (state.running) {
       chip.className = 'status-chip on';
       chipText.textContent = state.mode === 'vpn' ? '隧道运行中' : '运行中';
@@ -629,7 +635,7 @@
     sw.classList.toggle('on', !!state.running);
     sw.setAttribute('aria-checked', state.running ? 'true' : 'false');
     sw.disabled = !!state.busy || !state.mode;
-    $('heroState').textContent = state.busy ? (state.busyText || '处理中') : (state.running ? '运行中' : '已关闭');
+    $('heroState').textContent = state.busy ? (state.busyText || '处理中') : (state.updating ? '正在更新规则（可开关）' : (state.running ? '运行中' : '已关闭'));
 
     $('homeToday').textContent = fmt(stats.today);
     $('homeWeek').textContent = fmt(stats.week);
@@ -654,7 +660,7 @@
       autoSwitch.classList.toggle('on', !!state.autoUpdate);
       autoSwitch.setAttribute('aria-checked', state.autoUpdate ? 'true' : 'false');
     }
-    $('updateAll').disabled = !!state.busy;
+    $('updateAll').disabled = !!state.busy || !!state.updating;
     $('clearStats').disabled = !!state.busy;
     $('clearRuleLogs').disabled = !!state.busy;
   }
@@ -682,7 +688,7 @@
   }
 
   function updateRules(target) {
-    if (!state || state.busy || Date.now() < lockUntil) return;
+    if (!state || state.updating || Date.now() < lockUntil) return;
     lockUntil = Date.now() + 2200;
     try { bridge.updateRules(target); } catch (e) { showError('更新失败'); }
   }
@@ -995,7 +1001,12 @@
     $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
     applyTab();
     poll();
-    setInterval(poll, 1000);
+    // Poll gently and only while visible: this UI can stay open in the
+    // background and every poll rebuilds the full state on the Java side.
+    setInterval(function () { if (!document.hidden) poll(); }, 3000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) poll();
+    });
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

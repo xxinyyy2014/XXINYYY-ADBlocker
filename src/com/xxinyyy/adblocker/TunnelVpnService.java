@@ -29,6 +29,8 @@ public class TunnelVpnService extends VpnService {
     private volatile ParcelFileDescriptor tunFd;
     private volatile Process coreProcess;
     private volatile boolean starting;
+    private volatile boolean intentionalStop;
+    private volatile int restartAttempts;
     private AdBlockEngine engine;
 
     static boolean isActive() {
@@ -53,7 +55,7 @@ public class TunnelVpnService extends VpnService {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             io.execute(new Runnable() {
-                @Override public void run() { stopTunnel(); }
+                @Override public void run() { stopTunnel(true); }
             });
             return START_NOT_STICKY;
         }
@@ -61,6 +63,8 @@ public class TunnelVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
+        engine.setDesiredRunning(true);
+        intentionalStop = false;
         startForeground(notification());
         if (tunFd != null || starting) return START_STICKY;
         starting = true;
@@ -100,10 +104,15 @@ public class TunnelVpnService extends VpnService {
             }
             tunFd = fd;
             launchHelper();
-            waitForController();
+            if (waitForController()) {
+                restartAttempts = 0;
+            } else {
+                engine.reportVpnError("隧道内核未启动，请查看日志");
+                stopTunnel(false);
+            }
         } catch (Throwable t) {
             engine.reportVpnError("隧道启动失败: " + shortMessage(t));
-            stopTunnel();
+            stopTunnel(false);
         } finally {
             starting = false;
         }
@@ -159,18 +168,67 @@ public class TunnelVpnService extends VpnService {
             try { client.close(); } catch (Throwable ignored) {
             }
         }
+        watchCoreProcess(process);
     }
 
-    private void waitForController() {
+    /**
+     * If the helper/mihomo process dies while the TUN interface is up,
+     * traffic would be blackholed. Restart it with backoff; after repeated
+     * failures tear the tunnel down so the network works again.
+     */
+    private void watchCoreProcess(final Process process) {
+        Thread watcher = new Thread(new Runnable() {
+            @Override public void run() {
+                try { process.waitFor(); } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (intentionalStop || coreProcess != process || tunFd == null) return;
+                io.execute(new Runnable() {
+                    @Override public void run() { recoverCore(); }
+                });
+            }
+        }, "vpn-core-watcher");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    private void recoverCore() {
+        if (intentionalStop || tunFd == null) return;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            restartAttempts = attempt;
+            try { Thread.sleep(1000L << (attempt - 1)); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (intentionalStop || tunFd == null) return;
+            try {
+                coreProcess = null;
+                launchHelper();
+                if (waitForController()) {
+                    restartAttempts = 0;
+                    engine.clearVpnError();
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+            killCore();
+        }
+        restartAttempts = 0;
+        engine.reportVpnError("隧道内核多次异常退出，已自动关闭以恢复网络");
+        stopTunnel(false);
+    }
+
+    private boolean waitForController() {
         for (int i = 0; i < 30; i++) {
-            if (tunFd == null) return;
-            if (engine.isRunning()) return;
-            try { Thread.sleep(300); } catch (Throwable ignored) {}
+            if (tunFd == null) return false;
+            if (engine.isRunning()) return true;
+            try { Thread.sleep(300); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return engine.isRunning();
+            }
         }
-        if (tunFd != null && !engine.isRunning()) {
-            engine.reportVpnError("隧道内核未启动，请查看日志");
-            stopTunnel();
-        }
+        return engine.isRunning();
     }
 
     private void restartHelper() {
@@ -178,14 +236,19 @@ public class TunnelVpnService extends VpnService {
         try {
             killCore();
             launchHelper();
+            if (!waitForController()) {
+                engine.reportVpnError("隧道内核未启动，请查看日志");
+                stopTunnel(false);
+            }
         } catch (Throwable t) {
             engine.reportVpnError("隧道重启失败: " + shortMessage(t));
-            stopTunnel();
+            stopTunnel(false);
         }
     }
 
     private void killCore() {
         Process process = coreProcess;
+        // Detach first so the watcher treats this exit as intentional.
         coreProcess = null;
         if (process == null) return;
         try { process.destroy(); } catch (Throwable ignored) {
@@ -197,7 +260,9 @@ public class TunnelVpnService extends VpnService {
         }
     }
 
-    private void stopTunnel() {
+    private void stopTunnel(boolean userInitiated) {
+        intentionalStop = true;
+        if (userInitiated) engine.setDesiredRunning(false);
         killCore();
         ParcelFileDescriptor fd = tunFd;
         tunFd = null;
@@ -213,13 +278,14 @@ public class TunnelVpnService extends VpnService {
     @Override public void onRevoke() {
         engine.reportVpnError("VPN 权限已被系统撤销");
         io.execute(new Runnable() {
-            @Override public void run() { stopTunnel(); }
+            @Override public void run() { stopTunnel(false); }
         });
         super.onRevoke();
     }
 
     @Override public void onDestroy() {
         if (active == this) active = null;
+        intentionalStop = true;
         killCore();
         ParcelFileDescriptor fd = tunFd;
         tunFd = null;
