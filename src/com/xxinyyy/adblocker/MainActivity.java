@@ -36,7 +36,11 @@ public class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_LOGS = 1003;
     private WebView webView;
     private boolean pageLoaded;
-    private boolean pendingDailyCheck;
+    private boolean pendingAutoUpdateCheck;
+    // Set on the first MainActivity creation in this process. A static
+    // flag survives rotation/recreation within the process, so those do
+    // not count as cold starts; process death resets it.
+    private static boolean coldStartUpdateCheckDone;
     private AdBlockEngine engine;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -68,15 +72,21 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
                 pageLoaded = true;
-                if (pendingDailyCheck) {
-                    pendingDailyCheck = false;
-                    runDailyUpdateCheck();
+                if (pendingAutoUpdateCheck) {
+                    pendingAutoUpdateCheck = false;
+                    runAutoUpdateCheck();
                 }
             }
         });
         webView.addJavascriptInterface(new Bridge(), "AndroidApp");
         setContentView(webView);
         webView.loadUrl("file:///android_asset/ui/index.html");
+        // Every cold start checks for an update, in addition to the
+        // daily first-open check in onResume.
+        if (!coldStartUpdateCheckDone) {
+            coldStartUpdateCheckDone = true;
+            maybeAutoUpdateCheck(true);
+        }
     }
 
     @Override protected void onDestroy() {
@@ -98,7 +108,7 @@ public class MainActivity extends Activity {
         // notification count immediately instead of waiting for the
         // next 1-minute tick.
         if (engine != null) engine.maybeRefreshKeepAliveNotification(true);
-        maybeDailyUpdateCheck();
+        maybeAutoUpdateCheck(false);
         if (engine != null && engine.mode().isEmpty() && !engine.isRootAvailable()) {
             new Thread(new Runnable() {
                 @Override public void run() { engine.refreshRootAvailability(); }
@@ -124,25 +134,29 @@ public class MainActivity extends Activity {
                 });
     }
 
-    // Daily auto update check: only when the user opens the app
-    // (onResume), at most once per calendar day. The attempt date is
-    // recorded up front so a failed check does not retry on every
-    // re-entry; manual check in About stays available anytime.
-    private void maybeDailyUpdateCheck() {
+    // Auto update check: on every cold start, plus the first manual
+    // open of each calendar day (onResume). A cold-start check also
+    // records today's date so the following onResume does not repeat
+    // it; warm re-entries on the same day do not re-check. The JS
+    // side stays silent unless an update exists, and a dismissed
+    // ("稍后") version is not re-shown that day. Manual check in
+    // About stays available anytime.
+    private void maybeAutoUpdateCheck(boolean coldStart) {
         try {
             android.content.SharedPreferences prefs =
                     getSharedPreferences("adblock", MODE_PRIVATE);
             String today = new java.text.SimpleDateFormat("yyyy-MM-dd",
                     java.util.Locale.US).format(new java.util.Date());
-            if (today.equals(prefs.getString("daily_update_last_date", ""))) return;
+            if (!coldStart
+                    && today.equals(prefs.getString("daily_update_last_date", ""))) return;
             prefs.edit().putString("daily_update_last_date", today).apply();
-            if (pageLoaded) runDailyUpdateCheck();
-            else pendingDailyCheck = true;
+            if (pageLoaded) runAutoUpdateCheck();
+            else pendingAutoUpdateCheck = true;
         } catch (Throwable ignored) {
         }
     }
 
-    private void runDailyUpdateCheck() {
+    private void runAutoUpdateCheck() {
         if (webView == null) return;
         webView.evaluateJavascript(
                 "window.dshDailyUpdateCheck && window.dshDailyUpdateCheck();", null);

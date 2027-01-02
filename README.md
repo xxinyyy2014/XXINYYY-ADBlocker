@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.1.4-blue)
+![Version](https://img.shields.io/badge/Version-2.1.5-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,10 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.1.5
+
+- 自动检查更新改为每次冷启动也检查一遍（另保留每天第一次打开 App 时检查）：有新版才弹窗提示，无更新或检查失败完全静默；点「稍后」的版本当天不再重复弹窗。
 
 ### 2.1.4
 

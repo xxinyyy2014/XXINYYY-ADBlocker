@@ -939,7 +939,9 @@
     } catch (e) {}
   }
 
-  // Called by native code on the first manual app open of the day.
+  // Called by native code on every cold start and on the first
+  // manual app open of the day. Silent unless an update exists;
+  // a version dismissed with 稍后 is not re-shown that day.
   window.dshDailyUpdateCheck = function () {
     if (appUpdate.checking) return;
     try {
