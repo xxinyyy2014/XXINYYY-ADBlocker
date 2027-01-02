@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-1.5.5-blue)
+![Version](https://img.shields.io/badge/Version-1.5.6-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,17 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 1.5.6
+
+- 核心自恢复：核心进程意外死亡时自动重启，失败则清理路由并通知，避免 TUN 黑洞断网；看门狗需连续失败并确认进程死亡才介入，避免误杀。
+- DNS 防劫持：核心 DNS 改走 DoH（DNSPod 为主、阿里为备），明文 DNS 仅作 DoH 域名引导。
+- 规则合并去重：三路规则本地合并为单个规则集加载，按规则统计归属与合并前一致。
+- 规则更新加固：分源下载上限、https 域名白名单、校验门槛、缩水拒绝与失败回滚；小报告源站不可达时自动使用仓库镜像。
+- 更新不再卡界面：每路规则 25 秒总预算、整体 60 秒上限，异步更新不锁开关，失败保留旧规则并记录原因。
+- Root 模式稳定性：网卡探测排除虚拟网卡，杀核心等待退出，停止时无条件清理残留路由。
+- 控制器密钥改为每安装随机生成，明文流量仅放行本机。
+- 修复内置小报告规则格式、vpnhelper fd 处理；新增开机恢复；降低轮询与统计查询功耗。
 
 ### 1.5.5
 
