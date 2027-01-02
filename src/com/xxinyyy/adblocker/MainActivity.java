@@ -33,6 +33,7 @@ import java.util.List;
 
 public class MainActivity extends Activity {
     private static final int REQUEST_VPN = 1001;
+    private static final int REQUEST_EXPORT_LOGS = 1003;
     private WebView webView;
     private AdBlockEngine engine;
 
@@ -83,6 +84,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        // Manually opening the app refreshes the keepalive
+        // notification count immediately instead of waiting for the
+        // next 1-minute tick.
+        if (engine != null) engine.maybeRefreshKeepAliveNotification(true);
         if (engine != null && engine.mode().isEmpty() && !engine.isRootAvailable()) {
             new Thread(new Runnable() {
                 @Override public void run() { engine.refreshRootAvailability(); }
@@ -251,6 +256,32 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_EXPORT_LOGS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                final android.net.Uri uri = data.getData();
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        boolean ok = false;
+                        try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+                            if (out != null) {
+                                out.write(engine.exportLogsText().getBytes("UTF-8"));
+                                ok = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        final boolean done = ok;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                Toast.makeText(MainActivity.this,
+                                        done ? "日志已导出，可附到 GitHub issue" : "日志导出失败",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                }).start();
+            }
+            return;
+        }
         if (requestCode == REQUEST_VPN) {
             if (resultCode == RESULT_OK) {
                 startTunnelService();
@@ -376,6 +407,23 @@ public class MainActivity extends Activity {
         @JavascriptInterface public String requestBatteryUnrestricted() {
             runOnUiThread(new Runnable() {
                 @Override public void run() { openBatteryUnrestrictedSettings(); }
+            });
+            return "{}";
+        }
+        @JavascriptInterface public String exportLogs() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("text/plain");
+                        intent.putExtra(Intent.EXTRA_TITLE,
+                                "xxinyyy-adblocker-log.txt");
+                        startActivityForResult(intent, REQUEST_EXPORT_LOGS);
+                    } catch (Throwable ignored) {
+                        Toast.makeText(MainActivity.this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
+                    }
+                }
             });
             return "{}";
         }

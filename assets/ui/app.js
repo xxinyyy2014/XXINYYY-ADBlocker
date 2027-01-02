@@ -1047,6 +1047,7 @@
       try { bridge.openUrl(appUpdate.releaseUrl || RELEASES_URL); } catch (e) {}
     });
     $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
+    $('exportLogs').addEventListener('click', function () { try { bridge.exportLogs(); } catch (e) {} });
     applyTab();
     poll();
     // Poll gently and only while visible: this UI can stay open in the

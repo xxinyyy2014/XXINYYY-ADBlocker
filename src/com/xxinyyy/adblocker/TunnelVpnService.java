@@ -6,7 +6,10 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
 import android.net.LocalSocket;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.LocalSocketAddress;
 import android.net.VpnService;
 import android.os.Build;
@@ -91,8 +94,41 @@ public class TunnelVpnService extends VpnService {
                     .addDnsServer("119.29.29.29")
                     .setBlocking(false);
             if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false);
+            // The core runs under this app's UID; it MUST bypass the
+            // TUN or its own outbound traffic loops back in and the
+            // whole device loses network. If exclusion fails, abort
+            // instead of establishing a blackhole tunnel.
             try {
                 builder.addDisallowedApplication(getPackageName());
+            } catch (Throwable t) {
+                engine.addRunLog("隧道启动", "无法将自身排除出 VPN，已中止以避免断网: " + shortMessage(t), "失败");
+                engine.reportVpnError("隧道启动失败：无法排除自身流量");
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return;
+            }
+            // Pin the VPN to the current physical network so the
+            // system routes core/app traffic correctly on OEM ROMs.
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    java.util.List<Network> underlying = new java.util.ArrayList<Network>();
+                    Network[] networks = cm.getAllNetworks();
+                    if (networks != null) {
+                        for (Network n : networks) {
+                            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                            if (nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                                    && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                underlying.add(n);
+                            }
+                        }
+                    }
+                    if (!underlying.isEmpty()) {
+                        builder.setUnderlyingNetworks(underlying.toArray(new Network[0]));
+                    }
+                    engine.addRunLog("隧道启动", "底层网络 " + underlying.size()
+                            + " 个，DNS 明文 119.29.29.29/223.5.5.5，MTU 1500", "信息");
+                }
             } catch (Throwable ignored) {
             }
             ParcelFileDescriptor fd = builder.establish();
@@ -106,6 +142,7 @@ public class TunnelVpnService extends VpnService {
             launchHelper();
             if (waitForController()) {
                 restartAttempts = 0;
+                engine.addRunLog("隧道启动", "内核控制器已响应", "成功");
             } else {
                 engine.reportVpnError("隧道内核未启动，请查看日志");
                 stopTunnel(false);

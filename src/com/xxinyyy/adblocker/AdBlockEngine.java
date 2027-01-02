@@ -366,7 +366,7 @@ class AdBlockEngine {
         return RuleLogic.isValidOutboundIface(iface);
     }
 
-    private void addRunLog(String title, String detail, String result) {
+    void addRunLog(String title, String detail, String result) {
         try { stats.addLog("app", title, detail, "", result); } catch (Throwable ignored) {}
     }
 
@@ -1111,7 +1111,7 @@ class AdBlockEngine {
         b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
         b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
         b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
-        appendDnsConfig(b);
+        appendDnsConfig(b, false);
         b.append("tun:\n  enable: true\n  stack: mixed\n  device: mihomo0\n  ipv6: true\n  auto-route: true\n  auto-detect-interface: false\n  dns-hijack:\n    - any:53\n  mtu: 9000\n");
         appendRuleConfig(b);
         try (FileOutputStream out = new FileOutputStream(configFile)) {
@@ -1128,9 +1128,19 @@ class AdBlockEngine {
      * the DoH hostnames themselves (it requires IP literals there);
      * they never answer user queries. No 114 DNS anywhere.
      */
-    private void appendDnsConfig(StringBuilder b) {
+    private void appendDnsConfig(StringBuilder b, boolean tunnel) {
         b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
         b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
+        if (tunnel) {
+            // Tunnel mode: plain DNS only. The core runs under this
+            // app's UID inside the VpnService; DoH bootstrap (resolving
+            // doh.pub via plain DNS, then TLS out) proved fragile
+            // across devices/OEM VPN handling and caused device-wide
+            //断网 in 2.0.x, while pre-2.0 plain DNS worked. Root mode
+            // keeps DoH. DNSPod primary, AliDNS secondary.
+            b.append("  nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n");
+            return;
+        }
         b.append("  default-nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n");
         b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
         b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
@@ -1147,7 +1157,7 @@ class AdBlockEngine {
         b.append("profile:\n  store-selected: true\n  store-fake-ip: true\n");
         b.append("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n");
         b.append("  sniff:\n    TLS:\n      ports: [443, 8443]\n    HTTP:\n      ports: [80, 8080-8880]\n    QUIC:\n      ports: [443, 8443]\n");
-        appendDnsConfig(b);
+        appendDnsConfig(b, true);
         b.append("tun:\n  enable: true\n  stack: gvisor\n  file-descriptor: 100\n  ipv6: true\n  inet4-address:\n    - 198.18.0.1/30\n  inet6-address:\n    - fdfe:dcba:9876::1/126\n  auto-route: false\n  auto-detect-interface: false\n  dns-mode: hijack\n  dns-hijack:\n    - any:53\n  mtu: 1500\n");
         appendRuleConfig(b);
         try (FileOutputStream out = new FileOutputStream(vpnConfigFile)) {
@@ -1764,7 +1774,7 @@ class AdBlockEngine {
                 c.setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
                                 + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
-                                + "Safari/537.36 DSH-AdBlock/2.0.1");
+                                + "Safari/537.36 DSH-AdBlock/2.0.2");
                 c.setRequestProperty("Accept", "text/plain,*/*");
                 c.setRequestProperty("Accept-Encoding", "identity");
                 c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
@@ -2069,6 +2079,48 @@ class AdBlockEngine {
         } catch (Throwable t) {
             return "";
         }
+    }
+
+
+    /**
+     * Build a plain-text diagnostic bundle for GitHub issues: version,
+     * mode, device, app/rule logs and core log tail. Secrets are
+     * redacted; rule contents are not included.
+     */
+    String exportLogsText() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("XXINYYY ADBlocker diagnostic log\n");
+        sb.append("version: ").append(appVersion()).append("\n");
+        sb.append("mode: ").append(mode()).append(" running=").append(running)
+          .append(" desired=").append(isDesiredRunning()).append("\n");
+        sb.append("device: ").append(android.os.Build.MANUFACTURER).append(" ")
+          .append(android.os.Build.MODEL).append(" Android ")
+          .append(android.os.Build.VERSION.RELEASE).append(" (SDK ")
+          .append(android.os.Build.VERSION.SDK_INT).append(")\n");
+        sb.append("time: ").append(formatTime(System.currentTimeMillis())).append("\n\n");
+        try {
+            sb.append("== app/rule logs ==\n");
+            org.json.JSONArray logs = stats.recentLogsJson("all", 300);
+            for (int i = logs.length() - 1; i >= 0; i--) {
+                org.json.JSONObject o = logs.optJSONObject(i);
+                if (o == null) continue;
+                sb.append(o.optString("time")).append(" [").append(o.optString("kind"))
+                  .append("] ").append(o.optString("title")).append(" ")
+                  .append(o.optString("detail")).append(" ")
+                  .append(o.optString("result")).append("\n");
+            }
+        } catch (Throwable ignored) {}
+        sb.append("\n== core.log tail ==\n");
+        try {
+            byte[] data = readBytes(logFile);
+            int from = Math.max(0, data.length - 64 * 1024);
+            sb.append(new String(data, from, data.length - from, StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {}
+        String secret = prefs.getString("controller_secret", "");
+        String out = sb.toString();
+        if (secret != null && secret.length() >= 8) out = out.replace(secret, "<redacted>");
+        out = out.replace(LEGACY_SECRET, "<redacted>");
+        return out;
     }
 
     String getLogsJson(String kind, int limit) {

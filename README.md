@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.0.1-blue)
+![Version](https://img.shields.io/badge/Version-2.0.2-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,14 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.0.2
+
+- 修复隧道模式在多台设备上断网：隧道模式 DNS 改回明文（DNSPod/阿里），Root 模式保持 DoH；VPN 绑定底层网络，自身流量无法排除出 VPN 时中止启动避免黑洞。
+- 手动打开 App 时立即刷新保活通知今日拦截数。
+- 关于页按钮顺序调整为：开放源代码许可、查看源代码、查看更新日志、检查更新；应用介绍移入关于页。
+- 调试区新增“导出日志到本地”，便于在 GitHub 提交 issue 时附上日志。
+
 
 ### 2.0.1
 
