@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.0.4-blue)
+![Version](https://img.shields.io/badge/Version-2.1.0-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -140,24 +140,15 @@ build.sh              组装、签名 APK
 
 ## 更新记录
 
-### 2.0.4
+### 2.1.0
 
-- 修复 Root 模式下 Muse（Meta）域名反复重连无法联网：Root DNS 改为 DNSPod DoH + Cloudflare DoH 双路，Meta/Google/GitHub 等境外域名经 nameserver-policy 走 Cloudflare DoH（明文 DNSPod 兜底），国内域名保持 DNSPod DoH；Root 内核恢复为不带 gVisor 的构建（gVisor 仅隧道模式需要），避免 mixed 栈行为变化；拒绝 QUIC（UDP 443）迫使 HTTP/3 回退 TCP，避免 TUN 栈上 UDP 443 卡死导致 Meta/Muse 反复重连（DNS 不受影响）。
-
-### 2.0.3
-
-- 修复隧道模式内核因缺少 gVisor 构建标签无法启动导致断网（mihomo 构建加入 with_gvisor 标签）。
-- 修复隧道模式在多台设备上断网：隧道模式 DNS 改回明文（DNSPod/阿里），Root 模式保持 DoH；VPN 绑定底层网络，自身流量无法排除出 VPN 时中止启动避免黑洞。
-- 手动打开 App 时立即刷新保活通知今日拦截数。
-- 关于页按钮顺序调整为：开放源代码许可、查看源代码、查看更新日志、检查更新；应用介绍移入关于页。
-- 调试区新增“导出日志到本地”，便于在 GitHub 提交 issue 时附上日志。
-
-
-### 2.0.1
-
-- 保活通知可选显示今日拦截数（设置 → 后台运行，默认关闭，每分钟刷新一次）。
-- 关于页更新入口整合：检查更新发现新版后可直接点击下载，另保留查看更新日志。
+- 保活通知可选显示今日拦截数（设置 → 后台运行，默认关闭，每分钟刷新一次，手动打开 App 时立即刷新），可确认后台未被系统清理。
+- 关于页更新入口整合：检查更新发现新版后可直接点击下载，另保留查看更新日志；按钮顺序调整为开放源代码许可、查看源代码、查看更新日志、检查更新；应用介绍移入关于页。
 - 修复启动时主题色闪烁，首帧即应用保存的主题。
+- 修复隧道模式断网：隧道内核加入 gVisor 构建标签（此前 TUN 无法启动），隧道模式 DNS 改回明文 DNSPod/阿里，VPN 绑定底层网络，自身流量无法排除出 VPN 时中止启动避免黑洞。
+- Root 模式 DNS 改为 DNSPod DoH + Cloudflare DoH 双路，Meta/Google/GitHub 等境外域名经 nameserver-policy 走 Cloudflare DoH（明文 DNSPod 兜底），国内域名保持 DNSPod DoH；Root 内核不带 gVisor（仅隧道模式需要），避免 mixed 栈行为变化。
+- 拒绝 QUIC（UDP 443）迫使 HTTP/3 回退 TCP，避免 TUN 栈上 UDP 443 卡死导致部分 App 反复重连（DNS 不受影响）。
+- 调试区新增“导出日志到本地”，便于在 GitHub 提交 issue 时附上日志。
 
 ### 2.0.0
 
