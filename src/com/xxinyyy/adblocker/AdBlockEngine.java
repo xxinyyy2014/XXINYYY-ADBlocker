@@ -1088,6 +1088,11 @@ class AdBlockEngine {
             for (String ip : ipRules) {
                 b.append("  - ").append(ip).append(",REJECT,no-resolve\n");
             }
+            // Reject QUIC (UDP/443): HTTP/3 over the TUN mixed/gVisor
+            // stacks repeatedly stalled for Meta/Muse endpoints
+            // (UDP 443 + TCP retries in 2.0.3 log); browsers/apps
+            // fall back to TCP gracefully. DNS UDP/53 unaffected.
+            b.append("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n");
             b.append("  - MATCH,DIRECT\n");
             return;
         }
@@ -1095,7 +1100,7 @@ class AdBlockEngine {
         b.append("  awa:\n    type: file\n    behavior: classical\n    format: yaml\n    path: '").append(new File(rulesDir, "awa.yaml").getAbsolutePath()).append("'\n");
         b.append("  anti:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "anti.txt").getAbsolutePath()).append("'\n");
         b.append("  xbg:\n    type: file\n    behavior: domain\n    format: text\n    path: '").append(new File(rulesDir, "xbg.txt").getAbsolutePath()).append("'\n");
-        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - MATCH,DIRECT\n");
+        b.append("rules:\n  - RULE-SET,awa,REJECT\n  - RULE-SET,anti,REJECT\n  - RULE-SET,xbg,REJECT\n  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n  - MATCH,DIRECT\n");
     }
 
     private void writeConfig(String iface) throws Exception {
@@ -1142,8 +1147,18 @@ class AdBlockEngine {
             return;
         }
         b.append("  default-nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n");
-        b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
-        b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
+        b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
+        b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
+        // Foreign endpoints (Meta/Muse, Google, GitHub) repeatedly
+        // failed in root mode when resolved only via domestic DoH
+        // (2.0.3 log: constant reconnects to hatch-api.meta.ai /
+        // graph.facebook.com while other DIRECT traffic worked).
+        // Resolve these suffixes via Cloudflare DoH for correct
+        // foreign answers, with plain DNSPod as fallback if
+        // Cloudflare is unreachable; domestic/default stays DNSPod
+        // DoH primary. Bootstrap (default-nameserver) remains plain
+        // DNSPod/Ali only, no 1.1.1.1.
+        b.append("  nameserver-policy:\n    \"+.meta.ai,+.metaaivm.com,+.facebook.com,+.fbcdn.net,+.google.com,+.googleapis.com,+.github.com,+.githubusercontent.com\":\n      - https://cloudflare-dns.com/dns-query\n      - 119.29.29.29\n");
     }
 
     private void writeVpnConfig() throws Exception {
@@ -1774,7 +1789,7 @@ class AdBlockEngine {
                 c.setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
                                 + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
-                                + "Safari/537.36 DSH-AdBlock/2.0.3");
+                                + "Safari/537.36 DSH-AdBlock/2.0.4");
                 c.setRequestProperty("Accept", "text/plain,*/*");
                 c.setRequestProperty("Accept-Encoding", "identity");
                 c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");

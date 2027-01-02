@@ -17,10 +17,10 @@ echo "[1/3] Building mihomo for the VpnService tunnel (android + cmfa + with_gvi
     -o "$ROOT/build-tools/libmihomo.so" .
 )
 
-echo "[2/3] Building mihomo for Root mode"
+echo "[2/3] Building mihomo for Root mode (android; mixed stack, no gVisor)"
 ( cd "$ROOT/third_party/mihomo"
   GOOS=android GOARCH=arm64 CGO_ENABLED=0 "$GO" build \
-    -tags "android with_gvisor" -trimpath \
+    -tags "android" -trimpath \
     -ldflags="-s -w -X github.com/metacubex/mihomo/constant.Version=$VERSION" \
     -o "$ROOT/assets/mihomo.bin" .
 )

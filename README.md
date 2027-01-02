@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.0.3-blue)
+![Version](https://img.shields.io/badge/Version-2.0.4-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -139,6 +139,10 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.0.4
+
+- 修复 Root 模式下 Muse（Meta）域名反复重连无法联网：Root DNS 改为 DNSPod DoH + Cloudflare DoH 双路，Meta/Google/GitHub 等境外域名经 nameserver-policy 走 Cloudflare DoH（明文 DNSPod 兜底），国内域名保持 DNSPod DoH；Root 内核恢复为不带 gVisor 的构建（gVisor 仅隧道模式需要），避免 mixed 栈行为变化；拒绝 QUIC（UDP 443）迫使 HTTP/3 回退 TCP，避免 TUN 栈上 UDP 443 卡死导致 Meta/Muse 反复重连（DNS 不受影响）。
 
 ### 2.0.3
 
