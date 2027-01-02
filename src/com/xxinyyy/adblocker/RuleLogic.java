@@ -17,6 +17,24 @@ import java.util.TreeSet;
 final class RuleLogic {
     private RuleLogic() {}
 
+    private static final java.util.regex.Pattern IFACE_PATTERN =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9_.-]{1,32}$");
+
+    /**
+     * A usable physical outbound interface for the root core. The core's
+     * own TUN device (mihomo0) must never be chosen: after the old core
+     * is stopped the device disappears, and a new core bound to it has
+     * no working outbound path (device-wide断流). Other tunnel devices
+     * and loopback are likewise not physical outbounds.
+     */
+    static boolean isValidOutboundIface(String iface) {
+        if (iface == null) return false;
+        String s = iface.trim();
+        return IFACE_PATTERN.matcher(s).matches()
+                && !"lo".equals(s) && !"mihomo0".equals(s)
+                && !s.startsWith("tun") && !s.startsWith("utun");
+    }
+
     /**
      * Convert v2ray-style xbg rules to mihomo domain-text format:
      * "domain:example.com" (domain + subdomains) becomes "+.example.com",

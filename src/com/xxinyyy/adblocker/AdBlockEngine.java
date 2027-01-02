@@ -36,10 +36,14 @@ import java.util.Date;
 import java.util.List;
 import java.security.SecureRandom;
 import java.util.Locale;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -103,6 +107,19 @@ class AdBlockEngine {
     private final SharedPreferences prefs;
     private final StatsStore stats;
     private final ExecutorService actions = Executors.newSingleThreadExecutor();
+    // Rule updates run on their own daemon threads, never on the
+    // actions queue that handles the on/off switch: a dead rule source
+    // must not block toggling or startup for minutes.
+    private final ExecutorService updateExecutor = Executors.newFixedThreadPool(3,
+            new ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread th = new Thread(r, "rule-update");
+                    th.setDaemon(true);
+                    return th;
+                }
+            });
+    private volatile int updateGeneration;
+    private volatile boolean updateCancelRequested;
     private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor();
     private final List<RuleInfo> rules = new ArrayList<RuleInfo>();
     private final Pattern logPattern = Pattern.compile("time=\"([^\"]+)\".*--> ([^ ]+):[0-9]+ match ([^ ]+) using REJECT");
@@ -123,6 +140,17 @@ class AdBlockEngine {
     private volatile boolean wasRunning;
     private volatile boolean rootRecoveryQueued;
     private volatile int rootRecoveryAttempts;
+    // Watchdog state (monitor thread): consecutive controller health
+    // failures while the root core should be running. Recovery requires
+    // several failures spanning >=10s plus root-shell confirmation that
+    // the PID is actually dead — a single 700ms timeout under load must
+    // never kill a healthy core (that caused device-wide断流).
+    private int healthFailCount;
+    private long healthFailSince;
+    private long controllerUnresponsiveSince;
+    // Iface-switch guard: candidate new iface seen on consecutive checks.
+    private String pendingIface = "";
+    private int pendingIfaceCount;
     private volatile boolean rootChecked;
     private volatile boolean rootAvailable;
     // Deduplicated merged-rule total (domains + IP-CIDR), cached in prefs
@@ -135,8 +163,8 @@ class AdBlockEngine {
     // Diagnostics for the most recent httpGet call (update thread only):
     // a short human-readable failure reason for the rule log, and whether
     // the failure looked transient (worth one retry).
-    private String lastDownloadError = "";
-    private boolean lastDownloadTransient;
+    private final ThreadLocal<String> lastDownloadError = new ThreadLocal<String>();
+    private final ThreadLocal<Boolean> lastDownloadTransient = new ThreadLocal<Boolean>();
     private long logOffset;
     private boolean syncing;
     private static AdBlockEngine shared;
@@ -170,22 +198,36 @@ class AdBlockEngine {
         monitorTask[0] = new Runnable() {
             @Override public void run() {
                 if (shutDown) return;
-                // Schedule the next pass first so an exception below can
-                // never kill monitoring. Adaptive interval: snappy while
-                // running, lazy while stopped.
-                monitor.schedule(monitorTask[0], (running || busy) ? 2 : 15, TimeUnit.SECONDS);
+                try {
                 try { syncLog(); } catch (Throwable ignored) {}
                 if (!busy) checkCore();
-                // Root core died unexpectedly: recover instead of leaving
-                // stale ip rules / TUN routing blackholing traffic.
-                if (isRootMode() && isDesiredRunning() && wasRunning && !running
-                        && !busy && !updating && !rootRecoveryQueued && !isVpnActive()) {
-                    rootRecoveryQueued = true;
-                    actions.execute(new Runnable() {
-                        @Override public void run() { recoverRootCore(); }
-                    });
+                // Watchdog: only after >=3 consecutive health failures
+                // spanning >=10s do we even check whether the core PID
+                // died. Transient controller slowness is not death.
+                if (running) {
+                    healthFailCount = 0;
+                    healthFailSince = 0;
+                    controllerUnresponsiveSince = 0;
+                } else if (isRootMode() && isDesiredRunning() && wasRunning
+                        && !busy && !updating && !isVpnActive()) {
+                    long now = System.currentTimeMillis();
+                    if (healthFailCount == 0) healthFailSince = now;
+                    healthFailCount++;
+                    if (healthFailCount >= 3 && now - healthFailSince >= 10000
+                            && !rootRecoveryQueued) {
+                        rootRecoveryQueued = true;
+                        healthFailCount = 0;
+                        healthFailSince = 0;
+                        actions.execute(new Runnable() {
+                            @Override public void run() { checkRootCoreHealth(); }
+                        });
+                    }
+                } else if (!isDesiredRunning()) {
+                    healthFailCount = 0;
+                    healthFailSince = 0;
+                    controllerUnresponsiveSince = 0;
                 }
-                wasRunning = running;
+                wasRunning = running || wasRunning && isDesiredRunning() && isRootMode();
                 if (!isVpnMode() && !busy && running && !vpnStopQueued && isVpnActive()) {
                     vpnStopQueued = true;
                     actions.execute(new Runnable() {
@@ -207,7 +249,19 @@ class AdBlockEngine {
                         && !isVpnActive()) {
                     final String active = activeIface();
                     final String configured = rootIface;
-                    if (!active.isEmpty() && !configured.isEmpty() && !active.equals(configured)) {
+                    if (isValidIface(active) && !configured.isEmpty()
+                            && !active.equals(configured)) {
+                        // Require the same new iface on 2 consecutive
+                        // checks; flapping networks must not restart-loop.
+                        if (active.equals(pendingIface)) pendingIfaceCount++;
+                        else { pendingIface = active; pendingIfaceCount = 1; }
+                    } else {
+                        pendingIface = "";
+                        pendingIfaceCount = 0;
+                    }
+                    if (pendingIfaceCount >= 2 && !rootRecoveryQueued) {
+                        pendingIface = "";
+                        pendingIfaceCount = 0;
                         ifaceRestartQueued = true;
                         actions.execute(new Runnable() {
                             @Override public void run() {
@@ -236,6 +290,18 @@ class AdBlockEngine {
                         });
                     }
                 }
+                } catch (Throwable ignored) {
+                } finally {
+                    // Fixed-delay: next pass is scheduled only after this
+                    // one completes, so slow checks cannot queue up
+                    // back-to-back runs. Adaptive interval preserved.
+                    if (!shutDown) {
+                        try {
+                            monitor.schedule(monitorTask[0],
+                                    (running || busy) ? 2 : 15, TimeUnit.SECONDS);
+                        } catch (Throwable ignored) {}
+                    }
+                }
             }
         };
         monitor.schedule(monitorTask[0], 1, TimeUnit.SECONDS);
@@ -251,6 +317,7 @@ class AdBlockEngine {
         shutDown = true;
         monitor.shutdownNow();
         actions.shutdownNow();
+        updateExecutor.shutdownNow();
     }
 
     private String themeMode() {
@@ -295,8 +362,62 @@ class AdBlockEngine {
     }
 
     private boolean isValidIface(String iface) {
-        return iface != null && IFACE_PATTERN.matcher(iface).matches()
-                && !iface.startsWith("tun") && !iface.startsWith("utun") && !"lo".equals(iface);
+        return RuleLogic.isValidOutboundIface(iface);
+    }
+
+    private void addRunLog(String title, String detail, String result) {
+        try { stats.addLog("app", title, detail, "", result); } catch (Throwable ignored) {}
+    }
+
+    /** True only when root shell confirms our recorded core PID is gone
+     *  (or was reused by an unrelated process). */
+    private boolean isCorePidDead() {
+        String out = RootShell.run("D=" + RUNTIME + "; "
+                + "pid=$(cat $D/run/core.pid 2>/dev/null); "
+                + "if [ -n \"$pid\" ] && grep -aq \"$D/bin/mihomo\" /proc/$pid/cmdline 2>/dev/null; "
+                + "then echo CORE_ALIVE; else echo CORE_DEAD; fi");
+        return out.contains("CORE_DEAD");
+    }
+
+    /**
+     * Watchdog confirmation step (actions thread). PID dead -> recover.
+     * PID alive but controller silent -> log once and leave it alone;
+     * only after 90s of silence do a full stop-then-start.
+     */
+    private void checkRootCoreHealth() {
+        try {
+            if (!isRootMode() || !isDesiredRunning() || busy || updating) {
+                rootRecoveryQueued = false;
+                return;
+            }
+            checkCore();
+            if (running) {
+                controllerUnresponsiveSince = 0;
+                rootRecoveryQueued = false;
+                return;
+            }
+            if (isCorePidDead()) {
+                addRunLog("内核恢复", "健康检查连续失败且核心进程已退出，开始恢复", "失败");
+                recoverRootCore();
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (controllerUnresponsiveSince == 0) {
+                controllerUnresponsiveSince = now;
+                addRunLog("内核健康", "控制器无响应但核心进程存活，暂不重启", "失败");
+                rootRecoveryQueued = false;
+                return;
+            }
+            if (now - controllerUnresponsiveSince >= 90000) {
+                controllerUnresponsiveSince = 0;
+                addRunLog("内核恢复", "控制器持续无响应超过90秒，完整重启核心", "失败");
+                recoverRootCore();
+                return;
+            }
+            rootRecoveryQueued = false;
+        } catch (Throwable t) {
+            rootRecoveryQueued = false;
+        }
     }
 
     /** Poll the controller until the core answers or the deadline passes. */
@@ -331,6 +452,10 @@ class AdBlockEngine {
                     return;
                 }
                 if (!isDesiredRunning()) return;
+                // Full stop (waits for exit + unconditional route
+                // cleanup) before probing iface / starting, so the old
+                // core can never delete the new core's TUN or routes.
+                stopCoreQuiet();
                 startCoreQuiet();
                 if (waitCoreRunning(6)) {
                     rootRecoveryAttempts = 0;
@@ -536,15 +661,14 @@ class AdBlockEngine {
     }
 
     void runAutoUpdate(final Runnable done) {
-        if (busy) { done.run(); return; }
-        actions.execute(new Runnable() {
+        if (updating) { done.run(); return; }
+        updateExecutor.execute(new Runnable() {
             @Override public void run() {
-                if (!isAutoUpdateEnabled() || busy) {
+                try {
+                    if (isAutoUpdateEnabled()) doUpdate("all");
+                } finally {
                     done.run();
-                    return;
                 }
-                doUpdate("all");
-                done.run();
             }
         });
     }
@@ -692,7 +816,7 @@ class AdBlockEngine {
         busyText = text == null ? "" : text;
     }
 
-    private void startCore() {
+    private synchronized void startCore() {
         String startedIface = "";
         try {
             setBusy(true, "正在开启");
@@ -729,6 +853,7 @@ class AdBlockEngine {
             String out = RootShell.run(script);
             if (out.contains("ROUTE_CONFLICT")) {
                 error = "检测到其他代理的路由规则，请先关闭其他代理";
+                addRunLog("开启拦截", "路由冲突：table 2022 被其他代理占用，网卡 " + iface, "失败");
                 toast(error);
                 return;
             }
@@ -754,7 +879,7 @@ class AdBlockEngine {
         }
     }
 
-    private void stopCore() {
+    private synchronized void stopCore() {
         boolean stopped = false;
         try {
             setBusy(true, "正在关闭");
@@ -793,8 +918,25 @@ class AdBlockEngine {
     }
 
     private String iface() {
-        String out = RootShell.run("ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'").trim();
-        return out;
+        // Prefer the system's active network interface. A plain
+        // `ip route get` while our TUN is up returns mihomo0 itself;
+        // binding a new core to that (soon-deleted) device blackholes
+        // all traffic. The routing-mark probe bypasses table 2022 the
+        // same way the core's own outbound traffic does.
+        String active = activeIface();
+        if (isValidIface(active)) return active.trim();
+        String[] probes = {
+            "ip route get 1.1.1.1 mark 16777216",
+            "ip route get 1.1.1.1"
+        };
+        for (String probe : probes) {
+            String out = RootShell.run(probe
+                    + " 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'")
+                    .trim();
+            String first = out.split("\\s+")[0];
+            if (isValidIface(first)) return first;
+        }
+        return "";
     }
 
     private boolean isVpnActive() {
@@ -938,8 +1080,9 @@ class AdBlockEngine {
     }
 
     /**
-     * DNS via DoH only (DNSPod primary, AliDNS and Cloudflare as
-     * fallbacks) so plain-DNS
+     * DNS via DoH only (DNSPod primary, AliDNS fallback; Cloudflare
+     * DoH is unreliable from mainland networks and was removed after
+     *断流 reports) so plain-DNS
      * hijacking on the local network cannot poison answers. The plain
      * IPs under default-nameserver are used by mihomo solely to resolve
      * the DoH hostnames themselves (it requires IP literals there);
@@ -948,9 +1091,9 @@ class AdBlockEngine {
     private void appendDnsConfig(StringBuilder b) {
         b.append("dns:\n  enable: true\n  listen: 127.0.0.1:1053\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
         b.append("  fake-ip-filter:\n    - \"*.lan\"\n    - \"*.local\"\n    - \"*.localdomain\"\n    - \"localhost.ptlogin2.qq.com\"\n");
-        b.append("  default-nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n    - 1.1.1.1\n");
-        b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
-        b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n    - https://cloudflare-dns.com/dns-query\n");
+        b.append("  default-nameserver:\n    - 119.29.29.29\n    - 223.5.5.5\n");
+        b.append("  nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
+        b.append("  proxy-server-nameserver:\n    - https://doh.pub/dns-query\n    - https://dns.alidns.com/dns-query\n");
     }
 
     private void writeVpnConfig() throws Exception {
@@ -1019,23 +1162,38 @@ class AdBlockEngine {
      * Sets OWNED=1 when a live own core or our routes marker is present.
      */
     private String killOwnCoreScript() {
+        // OWNED: marker, pid file, or our TUN device all indicate table
+        // 2022 state came from a previous run of this app.
+        // Kill only our own binary (cmdline check guards PID reuse),
+        // then WAIT for exit (up to 3s, then SIGKILL) so the old core's
+        // shutdown cleanup cannot delete the new core's TUN/routes.
         return "OWNED=0; [ -f $D/run/routes-owned ] && OWNED=1; " +
+            "[ -f $D/run/core.pid ] && OWNED=1; " +
+            "ip link show mihomo0 >/dev/null 2>&1 && OWNED=1; " +
             "if [ -f $D/run/core.pid ]; then pid=$(cat $D/run/core.pid 2>/dev/null); " +
             "if [ -n \"$pid\" ] && grep -aq \"$D/bin/mihomo\" /proc/$pid/cmdline 2>/dev/null; then " +
-            "OWNED=1; kill $pid 2>/dev/null || true; sleep 0.6; fi; fi; ";
+            "kill $pid 2>/dev/null || true; i=0; " +
+            "while [ $i -lt 30 ] && [ -d /proc/$pid ]; do sleep 0.1; i=$((i+1)); done; " +
+            "if [ -d /proc/$pid ]; then kill -9 $pid 2>/dev/null || true; i=0; " +
+            "while [ $i -lt 20 ] && [ -d /proc/$pid ]; do sleep 0.1; i=$((i+1)); done; fi; " +
+            "fi; fi; ";
     }
 
     /**
-     * Shell fragment: remove only routing state this app created. The
-     * routes-owned marker is written at start; without it (and without a
-     * live own core) table 2022 may belong to another proxy, so leave it.
+     * Shell fragment: remove table-2022 routing + mihomo0. Always runs
+     * on explicit stop and before start (see startScript for the narrow
+     * foreign-proxy refusal).
      */
     private String cleanupRoutesScript() {
-        return "if [ \"$OWNED\" = 1 ]; then " +
-            "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p lookup 2022 2>/dev/null || break; done; " +
+        // Unconditional: table 2022 / mihomo0 are this app's own ids.
+        // Gating cleanup on marker/PID match left permanent blackholes
+        // (stop could not clean either) until reboot. Foreign processes
+        // are still never killed (cmdline check in killOwnCoreScript).
+        return "while ip rule show 2>/dev/null | grep -q 'lookup 2022'; do p=$(ip rule show | sed -n 's/^\\([0-9][0-9]*\\):.*lookup 2022.*/\\1/p' | head -n1); [ -n \"$p\" ] || break; ip rule del pref $p lookup 2022 2>/dev/null || break; done; " +
+            "for p in 8920 8995 9000 9001 9010; do ip rule del pref $p lookup 2022 2>/dev/null || true; done; " +
             "ip route flush table 2022 2>/dev/null || true; " +
             "ip link set mihomo0 down 2>/dev/null || true; ip link del mihomo0 2>/dev/null || true; " +
-            "rm -f $D/run/routes-owned; fi; ";
+            "rm -f $D/run/routes-owned $D/run/core.pid; ";
     }
 
     private String startScript(String iface) {
@@ -1044,9 +1202,15 @@ class AdBlockEngine {
         String home = files.getAbsolutePath();
         return "umask 022; D=" + RUNTIME + "; mkdir -p $D/run; " +
             killOwnCoreScript() +
-            // Refuse to trample another proxy's table-2022 routing.
-            "if [ \"$OWNED\" != 1 ] && ip rule show 2>/dev/null | grep -q 'lookup 2022'; then echo ROUTE_CONFLICT; exit 0; fi; " +
+            // Refuse only when table 2022 clearly belongs to another
+            // live proxy core (mihomo/clash/sing-box process that is not
+            // ours) and we have no ownership traces. Residual state
+            // from our own previous run is cleaned and start proceeds.
+            "FOREIGN=0; if [ \"$OWNED\" != 1 ] && ip rule show 2>/dev/null | grep -q 'lookup 2022'; then " +
+            "for d in /proc/[0-9]*; do if grep -aqE 'mihomo|clash|sing-box' $d/cmdline 2>/dev/null; then FOREIGN=1; break; fi; done; fi; " +
+            "if [ \"$FOREIGN\" = 1 ]; then echo ROUTE_CONFLICT; exit 0; fi; " +
             cleanupRoutesScript() +
+            "echo ROUTES_CLEANED; " +
             ": > '" + log + "'; " +
             "cd '" + home + "'; nohup $D/bin/mihomo -d '" + home + "' -f '" + cfg + "' >> '" + log + "' 2>&1 & echo $! > $D/run/core.pid; " +
             "touch $D/run/routes-owned; " +
@@ -1125,7 +1289,13 @@ class AdBlockEngine {
 
     void setEnabled(final boolean enabled) {
         if (mode().isEmpty() || isVpnMode()) return;
-        if (busy) return;
+        // Toggle takes precedence over any in-flight rule update: ask
+        // it to stop before its restart phase and run the toggle now
+        // on the actions queue (updates live on updateExecutor).
+        if (updating) {
+            updateCancelRequested = true;
+            updateGeneration++;
+        }
         actions.execute(new Runnable() {
             @Override public void run() {
                 if (enabled) startCore(); else stopCore();
@@ -1134,8 +1304,8 @@ class AdBlockEngine {
     }
 
     void updateRules(final String target) {
-        if (busy) return;
-        actions.execute(new Runnable() {
+        if (updating) return;
+        updateExecutor.execute(new Runnable() {
             @Override public void run() {
                 doUpdate(target);
             }
@@ -1168,38 +1338,68 @@ class AdBlockEngine {
         });
     }
 
+    // Update time budgets: a dead source must fail fast, keep old
+    // rules, and never hold the app hostage. Per source 25s across all
+    // its URLs/retries; whole update-all 60s (sources run in parallel,
+    // so one dead source cannot starve the others).
+    private static final long SOURCE_UPDATE_BUDGET_MS = 25000;
+    private static final long OVERALL_UPDATE_BUDGET_MS = 60000;
+
     private void doUpdate(String target) {
-        if (busy) return;
-        setBusy(true, "正在更新规则");
+        if (updating) return;
         updating = true;
+        updateCancelRequested = false;
+        final int generation = ++updateGeneration;
+        final long overallDeadline = System.currentTimeMillis() + OVERALL_UPDATE_BUDGET_MS;
         int updatedCount = 0, latestCount = 0, failedCount = 0;
         final List<String> updatedIds = new ArrayList<String>();
         boolean rolledBack = false;
         try {
             ensureRuleAssets();
-            if ("all".equals(target) || "awa".equals(target)) {
-                String outcome = updateOne(findRule("awa"), AWA_URLS, "awa");
-                updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
-                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("awa");
-                latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
-                failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
-                logRuleResult("awa", outcome);
+            final String[][] jobs = {
+                {"awa", null}, {"anti", null}, {"xbg", null}
+            };
+            List<Future<String>> futures = new ArrayList<Future<String>>();
+            List<String> jobIds = new ArrayList<String>();
+            for (String[] job : jobs) {
+                final String id = job[0];
+                if (!"all".equals(target) && !id.equals(target)) continue;
+                final String[] urls = "awa".equals(id) ? AWA_URLS
+                        : "anti".equals(id) ? ANTI_URLS : XBG_URLS;
+                jobIds.add(id);
+                futures.add(updateExecutor.submit(new Callable<String>() {
+                    @Override public String call() {
+                        long deadline = Math.min(overallDeadline,
+                                System.currentTimeMillis() + SOURCE_UPDATE_BUDGET_MS);
+                        return updateOne(findRule(id), urls, id, deadline, generation);
+                    }
+                }));
             }
-            if ("all".equals(target) || "anti".equals(target)) {
-                String outcome = updateOne(findRule("anti"), ANTI_URLS, "anti");
+            for (int i = 0; i < futures.size(); i++) {
+                String id = jobIds.get(i);
+                String outcome;
+                long remaining = overallDeadline - System.currentTimeMillis();
+                try {
+                    outcome = futures.get(i).get(Math.max(1, remaining),
+                            TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    futures.get(i).cancel(true);
+                    RuleInfo r = findRule(id);
+                    if (r != null) {
+                        r.status = "fail";
+                        r.error = "更新超时（超过总预算），已保留旧文件";
+                        prefs.edit().putString("status_" + id, "fail")
+                                .putString("error_" + id, r.error).apply();
+                    }
+                    outcome = OUTCOME_FAILED;
+                } catch (Throwable e) {
+                    outcome = OUTCOME_FAILED;
+                }
                 updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
-                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("anti");
+                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add(id);
                 latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
                 failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
-                logRuleResult("anti", outcome);
-            }
-            if ("all".equals(target) || "xbg".equals(target)) {
-                String outcome = updateOne(findRule("xbg"), XBG_URLS, "xbg");
-                updatedCount += OUTCOME_UPDATED.equals(outcome) ? 1 : 0;
-                if (OUTCOME_UPDATED.equals(outcome)) updatedIds.add("xbg");
-                latestCount += OUTCOME_LATEST.equals(outcome) ? 1 : 0;
-                failedCount += OUTCOME_FAILED.equals(outcome) ? 1 : 0;
-                logRuleResult("xbg", outcome);
+                logRuleResult(id, outcome);
             }
             loadRuleMetadata();
             // Regenerate the merged provider from the (possibly new)
@@ -1212,7 +1412,13 @@ class AdBlockEngine {
                 // retried on next start/config write.
                 error = "规则合并失败，已保留旧合并规则";
             }
-            if (updatedCount > 0 && running && !mode().isEmpty()) {
+            if (updateCancelRequested || generation != updateGeneration) {
+                // User toggled during update: toggle already took
+                // effect; do not restart the core under them. New rule
+                // files (if any) apply on next start.
+                try { stats.addLog("rule", "规则更新",
+                        "用户开关操作优先，已跳过更新后重启", "", "成功"); } catch (Throwable ignored) {}
+            } else if (updatedCount > 0 && running && !mode().isEmpty()) {
                 if (!mergedOk || !restartCoreAndWait()) {
                     rolledBack = true;
                     // New rules broke the core: restore the backups,
@@ -1256,7 +1462,6 @@ class AdBlockEngine {
             try { stats.addLog("rule", "规则更新", "更新出错: " + t, "", "失败"); } catch (Throwable ignored) {}
         } finally {
             updating = false;
-            setBusy(false, "");
         }
     }
 
@@ -1313,22 +1518,36 @@ class AdBlockEngine {
         }
     }
 
+    private String downloadError() {
+        String e = lastDownloadError.get();
+        return e == null ? "" : e;
+    }
+
     private RuleInfo findRule(String id) {
         for (RuleInfo r : rules) if (r.id.equals(id)) return r;
         return null;
     }
 
-    private String updateOne(RuleInfo r, String[] urls, String id) {
+    private String updateOne(RuleInfo r, String[] urls, String id,
+                             long deadlineMs, int generation) {
         if (r == null) return OUTCOME_FAILED;
         List<String> failures = new ArrayList<String>();
         for (String u : urls) {
+            if (System.currentTimeMillis() >= deadlineMs) {
+                failures.add("总预算耗尽（25秒），跳过剩余镜像");
+                break;
+            }
+            if (updateCancelRequested || generation != updateGeneration) {
+                failures.add("用户开关操作优先，更新已取消");
+                break;
+            }
             r.lastUrl = u;
             String label = u.substring(u.lastIndexOf('/') + 1);
             try {
-                byte[] data = httpGet(id, u);
+                byte[] data = httpGet(id, u, deadlineMs);
                 if (data == null || data.length == 0) {
-                    failures.add(label + "：" + (lastDownloadError.isEmpty()
-                            ? "下载失败" : lastDownloadError));
+                    failures.add(label + "：" + (downloadError().isEmpty()
+                            ? "下载失败" : downloadError()));
                     continue;
                 }
                 String invalid = validateError(id, data);
@@ -1346,6 +1565,11 @@ class AdBlockEngine {
                     failures.add(label + "：条数异常缩水（新 " + newCount
                             + " / 旧 " + oldCount + "）");
                     continue;
+                }
+                if (System.currentTimeMillis() >= deadlineMs
+                        || updateCancelRequested || generation != updateGeneration) {
+                    failures.add(label + "：下载完成但已超时/取消，未写入");
+                    break;
                 }
                 byte[] old = r.file.exists() ? readBytes(r.file) : null;
                 boolean same = old != null && Arrays.equals(old, data);
@@ -1448,9 +1672,10 @@ class AdBlockEngine {
      * allowlisted host, per-source size cap, and the platform default
      * TLS certificate/hostname verification (no custom trust managers).
      */
-    private byte[] httpGet(String id, String url) {
-        byte[] data = httpGetOnce(id, url);
-        if (data == null && lastDownloadTransient) {
+    private byte[] httpGet(String id, String url, long deadlineMs) {
+        byte[] data = httpGetOnce(id, url, deadlineMs);
+        if (data == null && Boolean.TRUE.equals(lastDownloadTransient.get())
+                && System.currentTimeMillis() + 3000 < deadlineMs) {
             // One retry for transient IO failures (timeout, reset, DNS
             // hiccup). HTTP status / allowlist / size rejections are not
             // retried: repeating them would not change the answer.
@@ -1458,32 +1683,40 @@ class AdBlockEngine {
                 Thread.currentThread().interrupt();
                 return null;
             }
-            data = httpGetOnce(id, url);
+            data = httpGetOnce(id, url, deadlineMs);
         }
         return data;
     }
 
-    private byte[] httpGetOnce(String id, String url) {
+    private byte[] httpGetOnce(String id, String url, long deadlineMs) {
         int maxBytes = RuleLogic.maxBytesFor(id);
-        lastDownloadError = "";
-        lastDownloadTransient = false;
+        lastDownloadError.set("");
+        lastDownloadTransient.set(false);
         String current = url;
         for (int hop = 0; hop <= 3; hop++) {
             HttpURLConnection c = null;
             try {
                 URL u = new URL(current);
                 if (!"https".equalsIgnoreCase(u.getProtocol())) {
-                    lastDownloadError = "拒绝非 https 地址";
+                    lastDownloadError.set("拒绝非 https 地址");
                     return null;
                 }
                 if (!RuleLogic.isAllowedRuleHost(id, u.getHost())) {
-                    lastDownloadError = "域名不在白名单：" + u.getHost();
+                    lastDownloadError.set("域名不在白名单：" + u.getHost());
+                    return null;
+                }
+                long remaining = deadlineMs - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    lastDownloadError.set("更新超时（总预算耗尽）");
+                    lastDownloadTransient.set(false);
                     return null;
                 }
                 c = (HttpURLConnection) u.openConnection();
                 c.setInstanceFollowRedirects(false);
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(60000);
+                // Fail fast on dead sources: 5s connect / 8s read,
+                // further bounded by the per-source deadline.
+                c.setConnectTimeout((int) Math.min(5000, remaining));
+                c.setReadTimeout((int) Math.min(8000, remaining));
                 // Conventional browser-like headers: some rule hosts sit
                 // behind Cloudflare bot checks that reject bare library
                 // user agents. Identity encoding avoids compression
@@ -1499,24 +1732,24 @@ class AdBlockEngine {
                 if (code >= 300 && code < 400) {
                     String location = c.getHeaderField("Location");
                     if (location == null || location.isEmpty()) {
-                        lastDownloadError = "重定向缺少 Location（HTTP " + code + "）";
+                        lastDownloadError.set("重定向缺少 Location（HTTP " + code + "）");
                         return null;
                     }
                     if (hop == 3) {
-                        lastDownloadError = "重定向次数过多（HTTP " + code + "）";
+                        lastDownloadError.set("重定向次数过多（HTTP " + code + "）");
                         return null;
                     }
                     current = new URL(u, location).toString();
                     continue;
                 }
                 if (code != 200) {
-                    lastDownloadError = "HTTP " + code;
-                    lastDownloadTransient = code >= 500;
+                    lastDownloadError.set("HTTP " + code);
+                    lastDownloadTransient.set(code >= 500);
                     return null;
                 }
                 if (c.getContentLengthLong() > maxBytes) {
-                    lastDownloadError = "文件过大（" + c.getContentLengthLong()
-                            + " 字节，上限 " + maxBytes + "）";
+                    lastDownloadError.set("文件过大（" + c.getContentLengthLong()
+                            + " 字节，上限 " + maxBytes + "）");
                     return null;
                 }
                 try (InputStream in = c.getInputStream()) {
@@ -1524,28 +1757,33 @@ class AdBlockEngine {
                     byte[] buf = new byte[1 << 15];
                     int n;
                     while ((n = in.read(buf)) > 0) {
+                        if (System.currentTimeMillis() >= deadlineMs) {
+                            lastDownloadError.set("更新超时（总预算耗尽）");
+                            lastDownloadTransient.set(false);
+                            return null;
+                        }
                         if (out.size() + n > maxBytes) {
-                            lastDownloadError = "文件过大（超过上限 " + maxBytes + " 字节）";
+                            lastDownloadError.set("文件过大（超过上限 " + maxBytes + " 字节）");
                             return null;
                         }
                         out.write(buf, 0, n);
                     }
                     if (out.size() == 0) {
-                        lastDownloadError = "返回内容为空";
-                        lastDownloadTransient = true;
+                        lastDownloadError.set("返回内容为空");
+                        lastDownloadTransient.set(true);
                         return null;
                     }
                     return out.toByteArray();
                 }
             } catch (Throwable t) {
-                lastDownloadError = describeError(t);
-                lastDownloadTransient = t instanceof java.io.IOException;
+                lastDownloadError.set(describeError(t));
+                lastDownloadTransient.set(t instanceof java.io.IOException);
                 return null;
             } finally {
                 if (c != null) c.disconnect();
             }
         }
-        lastDownloadError = "重定向次数过多";
+        lastDownloadError.set("重定向次数过多");
         return null;
     }
 
@@ -1607,24 +1845,43 @@ class AdBlockEngine {
         return null;
     }
 
-    private void stopCoreQuiet() {
+    private synchronized void stopCoreQuiet() {
         try { RootShell.run(stopScript()); Thread.sleep(300); } catch (Throwable ignored) {}
         running = false;
         rootIface = "";
     }
 
-    private void startCoreQuiet() {
+    /** Start root core; every failure path is logged (was silent). */
+    private synchronized boolean startCoreQuiet() {
         try {
             ensureBinary();
             if (!logFile.exists()) logFile.createNewFile();
             String iface = iface();
-            if (!isValidIface(iface)) return;
+            if (!isValidIface(iface)) {
+                addRunLog("内核启动", "未找到可用物理网卡（探测结果为空或为隧道设备）", "失败");
+                return false;
+            }
             rootIface = iface;
             writeConfig(iface);
-            RootShell.run(startScript(iface));
+            String out = RootShell.run(startScript(iface));
+            if (out.contains("ROUTE_CONFLICT")) {
+                addRunLog("内核启动", "路由冲突：table 2022 被其他代理占用，网卡 " + iface, "失败");
+                return false;
+            }
             Thread.sleep(700);
             checkCore();
-        } catch (Throwable ignored) {}
+            if (running) {
+                addRunLog("内核启动", "已启动，网卡 " + iface, "成功");
+            } else {
+                String tail = tailLog(5).replace('\n', ' ').trim();
+                addRunLog("内核启动", "启动后无响应，网卡 " + iface
+                        + (tail.isEmpty() ? "" : "：" + tail), "失败");
+            }
+            return running;
+        } catch (Throwable t) {
+            addRunLog("内核启动", "启动异常：" + t, "失败");
+            return false;
+        }
     }
 
     /**

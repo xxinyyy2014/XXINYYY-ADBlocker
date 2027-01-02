@@ -155,6 +155,17 @@ public class RuleLogicTest {
         check("attribution index is compact hashes",
                 index.entryCount() > 0 && index.approxBytes() == index.entryCount() * 8 + 144);
 
+        check("iface wlan0 ok", RuleLogic.isValidOutboundIface("wlan0"));
+        check("iface rmnet ok", RuleLogic.isValidOutboundIface("rmnet_data1"));
+        check("iface mihomo0 rejected", !RuleLogic.isValidOutboundIface("mihomo0"));
+        check("iface tun rejected", !RuleLogic.isValidOutboundIface("tun0")
+                && !RuleLogic.isValidOutboundIface("utun3"));
+        check("iface lo/null/empty rejected", !RuleLogic.isValidOutboundIface("lo")
+                && !RuleLogic.isValidOutboundIface(null)
+                && !RuleLogic.isValidOutboundIface(""));
+        check("iface junk rejected", !RuleLogic.isValidOutboundIface("wlan0;rm")
+                && !RuleLogic.isValidOutboundIface("a b"));
+
         check("validCidr rejects bad prefix/octet",
                 RuleLogic.validCidr("IP-CIDR", "1.2.3.0/33") == null
                         && RuleLogic.validCidr("IP-CIDR", "1.2.3.256/24") == null
