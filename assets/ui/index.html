@@ -5,6 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <meta name="color-scheme" content="dark light">
   <title>XXINYYY ADBlocker</title>
+  <script>
+    // Apply the cached theme before first paint so the app does not
+    // flash the CSS default (green) theme, then switch. applyTheme()
+    // in app.js refreshes this cache on every render.
+    (function () {
+      try {
+        var cached = JSON.parse(localStorage.getItem('dsh-theme-cache') || 'null');
+        if (!cached) return;
+        var root = document.documentElement;
+        if (cached.theme) root.dataset.theme = cached.theme;
+        if (cached.amoled) root.dataset.amoled = cached.amoled;
+        if (cached.vars) {
+          for (var k in cached.vars) root.style.setProperty(k, cached.vars[k]);
+        }
+        if (cached.bg) root.style.background = cached.bg;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -278,6 +296,15 @@
               <span></span>
             </button>
           </div>
+          <div class="setting-row" id="keepAliveTodayRow">
+            <div>
+              <div>保活通知显示今日拦截数</div>
+              <div class="setting-desc">常驻通知显示今日拦截次数，每分钟刷新一次，可确认后台未被系统清理</div>
+            </div>
+            <button class="small-switch" id="keepAliveTodaySwitch" type="button" role="switch" aria-checked="false" aria-label="保活通知显示今日拦截数">
+              <span></span>
+            </button>
+          </div>
           <div class="setting-row">
             <div>
               <div>电池不受限</div>
@@ -357,7 +384,7 @@
         </div>
         <div class="about-app-name">XXINYYY ADBlocker</div>
         <div class="about-app-version" id="aboutVersion">版本 —</div>
-        <div class="about-update" id="aboutUpdateStatus">正在检查更新…</div>
+        <button class="about-update" id="aboutUpdateStatus" type="button">正在检查更新…</button>
       </div>
       <div class="about-section">关于</div>
       <button class="about-item" id="aboutSource" type="button">
@@ -380,21 +407,21 @@
       </button>
       <button class="about-item" id="aboutUpdates" type="button">
         <span class="about-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1H7a2 2 0 0 0-2 2v18c0 1.1.9 2 2 2h10a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm0 18H7V5h10v14zm-5-2 4-4h-3V8h-2v5H8l4 4z"/></svg>
-        </span>
-        <span class="about-item-text">
-          <b>获取更新</b>
-          <small>检查软件更新和新功能</small>
-        </span>
-        <svg class="about-chevron" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.3 6.7 8 8l4 4-4 4 1.3 1.3L15.6 12z"/></svg>
-      </button>
-      <button class="about-item" id="aboutDirectUpdate" type="button">
-        <span class="about-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
         </span>
         <span class="about-item-text">
-          <b>直接更新</b>
-          <small>直接从 GitHub 下载最新版 APK</small>
+          <b>检查更新</b>
+          <small id="aboutUpdatesDesc">检查 GitHub 最新版本</small>
+        </span>
+        <svg class="about-chevron" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.3 6.7 8 8l4 4-4 4 1.3 1.3L15.6 12z"/></svg>
+      </button>
+      <button class="about-item" id="aboutReleaseNotes" type="button">
+        <span class="about-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 1H7a2 2 0 0 0-2 2v18c0 1.1.9 2 2 2h10a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm0 18H7V5h10v14zm-5-2 4-4h-3V8h-2v5H8l4 4z"/></svg>
+        </span>
+        <span class="about-item-text">
+          <b>查看更新日志</b>
+          <small>在 GitHub 查看最新 Release 说明</small>
         </span>
         <svg class="about-chevron" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.3 6.7 8 8l4 4-4 4 1.3 1.3L15.6 12z"/></svg>
       </button>

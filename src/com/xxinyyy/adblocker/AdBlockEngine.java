@@ -51,7 +51,7 @@ class AdBlockEngine {
     static final String RUNTIME = "/data/adb/dsh_adblock";
     private static final String BIN = RUNTIME + "/bin/mihomo";
     private static final String PID_FILE = RUNTIME + "/run/core.pid";
-    // Pre-2.0.0 (1.5.5 and earlier) builds used a hardcoded controller secret. It is kept only
+    // Pre-2.0.0 builds used a hardcoded controller secret. It is kept only
     // so a legacy core left running by an old version can still be stopped;
     // new configs always use a per-install random secret (controllerSecret()).
     private static final String LEGACY_SECRET = "dsh-adblock-2027";
@@ -200,6 +200,7 @@ class AdBlockEngine {
                 if (shutDown) return;
                 try {
                 try { syncLog(); } catch (Throwable ignored) {}
+                maybeRefreshKeepAliveNotification(false);
                 if (!busy) checkCore();
                 // Watchdog: only after >=3 consecutive health failures
                 // spanning >=10s do we even check whether the core PID
@@ -616,6 +617,44 @@ class AdBlockEngine {
         return prefs.getBoolean("keep_alive", false);
     }
 
+    boolean isKeepAliveShowToday() {
+        return prefs.getBoolean("keep_alive_show_today", false);
+    }
+
+    void setKeepAliveShowToday(boolean enabled) {
+        prefs.edit().putBoolean("keep_alive_show_today", enabled).apply();
+        lastKeepAliveNotifyAt = 0L;
+        lastKeepAliveNotifyText = "";
+        maybeRefreshKeepAliveNotification(true);
+    }
+
+    // Keepalive notification refresh is throttled to once per minute
+    // and only when the displayed text actually changed, piggybacking on
+    // the existing monitor pass: no extra polling, no wake locks.
+    private long lastKeepAliveNotifyAt = 0L;
+    private String lastKeepAliveNotifyText = "";
+
+    void maybeRefreshKeepAliveNotification(boolean force) {
+        try {
+            if (!isKeepAlive()) return;
+            long now = System.currentTimeMillis();
+            if (!force && now - lastKeepAliveNotifyAt < 60L * 1000L) return;
+            String text = KeepAliveService.notificationText(context);
+            if (!force && text.equals(lastKeepAliveNotifyText)) {
+                lastKeepAliveNotifyAt = now;
+                return;
+            }
+            lastKeepAliveNotifyAt = now;
+            lastKeepAliveNotifyText = text;
+            KeepAliveService.refresh(context);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    long todayInterceptCount() {
+        return stats.todayCount();
+    }
+
     boolean isStoreLogs() {
         return prefs.getBoolean("store_logs", true);
     }
@@ -627,6 +666,7 @@ class AdBlockEngine {
 
     void setKeepAlive(boolean enabled) {
         prefs.edit().putBoolean("keep_alive", enabled).apply();
+        if (enabled) maybeRefreshKeepAliveNotification(true);
     }
 
     boolean isBatteryUnrestricted() {
@@ -1724,7 +1764,7 @@ class AdBlockEngine {
                 c.setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
                                 + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
-                                + "Safari/537.36 DSH-AdBlock/2.0.0");
+                                + "Safari/537.36 DSH-AdBlock/2.0.1");
                 c.setRequestProperty("Accept", "text/plain,*/*");
                 c.setRequestProperty("Accept-Encoding", "identity");
                 c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
@@ -1983,6 +2023,7 @@ class AdBlockEngine {
             root.put("autoUpdate", isAutoUpdateEnabled());
             root.put("hideRecents", isHideRecents());
             root.put("keepAlive", isKeepAlive());
+            root.put("keepAliveShowToday", isKeepAliveShowToday());
             root.put("storeLogs", isStoreLogs());
             root.put("batteryUnrestricted", isBatteryUnrestricted());
             root.put("mode", mode());

@@ -38,8 +38,12 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(Color.parseColor("#0E1512"));
-        getWindow().setNavigationBarColor(Color.parseColor("#0E1512"));
+        // Match the saved theme before the WebView paints, so startup
+        // does not flash the default dark-green background.
+        String initialBg = initialBackgroundColor();
+        getWindow().setBackgroundDrawable(new ColorDrawable(Color.parseColor(initialBg)));
+        getWindow().setStatusBarColor(Color.parseColor(initialBg));
+        getWindow().setNavigationBarColor(Color.parseColor(initialBg));
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
         }
@@ -49,7 +53,7 @@ public class MainActivity extends Activity {
         if (engine.isKeepAlive()) startKeepAlive();
         applyRecentsPreference();
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#0E1512"));
+        webView.setBackgroundColor(Color.parseColor(initialBg));
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -102,6 +106,26 @@ public class MainActivity extends Activity {
                         if (!"true".equals(value)) finish();
                     }
                 });
+    }
+
+    private String initialBackgroundColor() {
+        try {
+            android.content.SharedPreferences prefs =
+                    getSharedPreferences("adblock", MODE_PRIVATE);
+            String mode = prefs.getString("theme_mode", "auto");
+            boolean dark;
+            if ("dark".equals(mode)) dark = true;
+            else if ("light".equals(mode)) dark = false;
+            else {
+                int night = getResources().getConfiguration().uiMode
+                        & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+                dark = night == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            }
+            if (dark && prefs.getBoolean("theme_amoled", false)) return "#000000";
+            return dark ? "#0E1512" : "#F5FAF6";
+        } catch (Throwable ignored) {
+            return "#0E1512";
+        }
     }
 
     private String currentVersionName() {
@@ -345,6 +369,10 @@ public class MainActivity extends Activity {
             });
             return "{}";
         }
+        @JavascriptInterface public String setKeepAliveShowToday(boolean enabled) {
+            engine.setKeepAliveShowToday(enabled);
+            return "{}";
+        }
         @JavascriptInterface public String requestBatteryUnrestricted() {
             runOnUiThread(new Runnable() {
                 @Override public void run() { openBatteryUnrestrictedSettings(); }
@@ -382,7 +410,7 @@ public class MainActivity extends Activity {
                         try {
                             c = (HttpURLConnection) new URL(
                                     "https://api.github.com/repos/xxinyyy2014/XXINYYY-ADBlocker/releases/latest").openConnection();
-                            c.setConnectTimeout(8000);
+                            c.setConnectTimeout(5000);
                             c.setReadTimeout(8000);
                             c.setRequestProperty("Accept", "application/vnd.github+json");
                             c.setRequestProperty("User-Agent", "XXINYYY-ADBlocker/" + current);

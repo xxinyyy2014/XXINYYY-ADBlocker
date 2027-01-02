@@ -3,7 +3,7 @@
 ![Android 8+](https://img.shields.io/badge/Android-8.0%2B-brightgreen)
 ![arm64-v8a](https://img.shields.io/badge/ABI-arm64--v8a-blue)
 ![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-green)
-![Version](https://img.shields.io/badge/Version-2.0.0-blue)
+![Version](https://img.shields.io/badge/Version-2.0.1-blue)
 
 一个轻量的 Android 广告域名拦截工具，提供两种运行模式：
 
@@ -60,7 +60,7 @@
 
 升级时保留数据即可覆盖安装；正式版与本地自行构建的 APK 签名不同，不能直接互相覆盖更新。
 
-“关于 → 直接更新”指向最新 Release 中固定文件名的 `XXINYYY-ADBlocker.apk`。发布新版本时请同时上传这个固定文件名，保证旧版本内的入口可用。
+“关于 → 检查更新”发现新版后下载最新 Release 中固定文件名的 `XXINYYY-ADBlocker.apk`。发布新版本时请同时上传这个固定文件名，保证旧版本内的入口可用。
 
 ## 使用与限制
 
@@ -139,6 +139,12 @@ build.sh              组装、签名 APK
 ```
 
 ## 更新记录
+
+### 2.0.1
+
+- 保活通知可选显示今日拦截数（设置 → 后台运行，默认关闭，每分钟刷新一次）。
+- 关于页更新入口整合：检查更新发现新版后可直接点击下载，另保留查看更新日志。
+- 修复启动时主题色闪烁，首帧即应用保存的主题。
 
 ### 2.0.0
 

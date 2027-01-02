@@ -237,6 +237,21 @@
     root.style.setProperty('--heat-3', rgbaOf(accent, 0.58));
     root.style.setProperty('--heat-4', accent);
 
+    try {
+      var vars = {};
+      ['--primary','--on-primary','--primary-container','--on-primary-container',
+       '--secondary-container','--on-secondary-container','--accent-glow','--primary-glow',
+       '--bg','--bg2','--surface','--surface-container','--surface-container-high',
+       '--surface-container-highest','--outline','--outline-variant','--hero-start',
+       '--hero-mid','--hero-end','--hero-glow','--hero-border','--chart-end','--divider',
+       '--heat-1','--heat-2','--heat-3','--heat-4'].forEach(function (name) {
+        vars[name] = root.style.getPropertyValue(name);
+      });
+      localStorage.setItem('dsh-theme-cache', JSON.stringify({
+        theme: root.dataset.theme, amoled: root.dataset.amoled, bg: bg, vars: vars
+      }));
+    } catch (e) {}
+
     var nav = surfaceContainer;
     var key = bg + '|' + nav + '|' + (dark ? '0' : '1');
     if (key !== lastBarsKey && bridge && typeof bridge.setSystemBars === 'function') {
@@ -457,6 +472,12 @@
     var keepSwitch = $('keepAliveSwitch');
     keepSwitch.classList.toggle('on', !!state.keepAlive);
     keepSwitch.setAttribute('aria-checked', state.keepAlive ? 'true' : 'false');
+    var keepTodayRow = $('keepAliveTodayRow');
+    var keepTodaySwitch = $('keepAliveTodaySwitch');
+    keepTodayRow.classList.toggle('disabled', !state.keepAlive);
+    keepTodaySwitch.disabled = !state.keepAlive;
+    keepTodaySwitch.classList.toggle('on', !!state.keepAliveShowToday);
+    keepTodaySwitch.setAttribute('aria-checked', state.keepAliveShowToday ? 'true' : 'false');
     var batteryButton = $('batteryButton');
     batteryButton.textContent = state.batteryUnrestricted ? '已不受限' : '去授权';
     batteryButton.disabled = !!state.batteryUnrestricted;
@@ -801,12 +822,20 @@
       status.textContent = appUpdate.error;
       status.classList.add('error');
     } else if (appUpdate.available && appUpdate.latest) {
-      status.textContent = '有可用更新：v' + appUpdate.latest;
+      status.textContent = '有可用更新：v' + appUpdate.latest + '，点击下载';
       status.classList.add('available');
     } else if (appUpdate.checked) {
       status.textContent = '已是最新版本';
     } else {
       status.textContent = '正在检查更新…';
+    }
+    var desc = $('aboutUpdatesDesc');
+    if (desc) {
+      desc.textContent = appUpdate.checking ? '正在检查 GitHub 最新版本…'
+        : appUpdate.error ? '检查失败，点击重试'
+        : appUpdate.available ? '发现 v' + appUpdate.latest + '，点击下载 APK'
+        : appUpdate.checked ? '已是最新版本，点击重新检查'
+        : '检查 GitHub 最新版本';
     }
     var sw = $('storeLogsSwitch');
     if (sw) {
@@ -900,6 +929,24 @@
     poll();
   }
 
+  function onUpdateAction() {
+    if (appUpdate.checking) return;
+    if (appUpdate.available) {
+      var url = appUpdate.apkUrl || appUpdate.releaseUrl || DIRECT_APK_URL;
+      try { bridge.openUrl(url); } catch (e) {}
+      return;
+    }
+    checkAppUpdate();
+  }
+
+  function toggleKeepAliveToday() {
+    if (!state || !state.keepAlive) return;
+    state.keepAliveShowToday = !state.keepAliveShowToday;
+    renderSettings();
+    try { bridge.setKeepAliveShowToday(!!state.keepAliveShowToday); } catch (e) {}
+    poll();
+  }
+
   function toggleKeepAlive() {
     if (!state) return;
     state.keepAlive = !state.keepAlive;
@@ -907,6 +954,7 @@
     sw.classList.toggle('on', !!state.keepAlive);
     sw.setAttribute('aria-checked', state.keepAlive ? 'true' : 'false');
     try { bridge.setKeepAlive(!!state.keepAlive); } catch (e) {}
+    renderSettings();
     poll();
   }
 
@@ -970,6 +1018,7 @@
     });
     $('hideRecentsSwitch').addEventListener('click', toggleHideRecents);
     $('keepAliveSwitch').addEventListener('click', toggleKeepAlive);
+    $('keepAliveTodaySwitch').addEventListener('click', toggleKeepAliveToday);
     $('batteryButton').addEventListener('click', requestBatteryUnrestricted);
     $('modeVpnButton').addEventListener('click', function () { chooseMode('vpn'); });
     $('modeRootButton').addEventListener('click', function () { chooseMode('root'); });
@@ -992,11 +1041,10 @@
     $('aboutLicense').addEventListener('click', function () {
       try { bridge.openUrl(NOTICE_URL); } catch (e) {}
     });
-    $('aboutUpdates').addEventListener('click', function () {
-      try { bridge.openUrl(RELEASES_URL); } catch (e) {}
-    });
-    $('aboutDirectUpdate').addEventListener('click', function () {
-      try { bridge.openUrl(DIRECT_APK_URL); } catch (e) {}
+    $('aboutUpdates').addEventListener('click', onUpdateAction);
+    $('aboutUpdateStatus').addEventListener('click', onUpdateAction);
+    $('aboutReleaseNotes').addEventListener('click', function () {
+      try { bridge.openUrl(appUpdate.releaseUrl || RELEASES_URL); } catch (e) {}
     });
     $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
     applyTab();

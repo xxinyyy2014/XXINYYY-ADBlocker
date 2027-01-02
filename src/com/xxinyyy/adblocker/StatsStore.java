@@ -167,6 +167,15 @@ class StatsStore {
         try { return c.moveToFirst() ? c.getLong(0) : 0L; } finally { c.close(); }
     }
 
+    synchronized long todayCount() {
+        try {
+            return count("ts >= ? AND ts < ?",
+                    new String[]{String.valueOf(dayStart(0)), String.valueOf(dayStart(-1))});
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     synchronized JSONObject summaryJson() throws Exception {
         // The UI polls state every few seconds; serving a short-lived
         // cache keeps that from turning into dozens of SQL queries.
