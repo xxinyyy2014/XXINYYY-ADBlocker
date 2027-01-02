@@ -51,7 +51,7 @@ class AdBlockEngine {
     static final String RUNTIME = "/data/adb/dsh_adblock";
     private static final String BIN = RUNTIME + "/bin/mihomo";
     private static final String PID_FILE = RUNTIME + "/run/core.pid";
-    // Pre-1.5.6 builds used a hardcoded controller secret. It is kept only
+    // Pre-2.0.0 (1.5.5 and earlier) builds used a hardcoded controller secret. It is kept only
     // so a legacy core left running by an old version can still be stopped;
     // new configs always use a per-install random secret (controllerSecret()).
     private static final String LEGACY_SECRET = "dsh-adblock-2027";
@@ -1247,7 +1247,7 @@ class AdBlockEngine {
 
     private void checkCore() {
         if (checkCoreWithSecret(controllerSecret())) return;
-        // Migration: a core left running by a pre-1.5.6 build still uses
+        // Migration: a core left running by a pre-2.0.0 build still uses
         // the old hardcoded secret. Detect it so it can be stopped, but
         // never write that secret into a new config.
         checkCoreWithSecret(LEGACY_SECRET);
@@ -1724,7 +1724,7 @@ class AdBlockEngine {
                 c.setRequestProperty("User-Agent",
                         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
                                 + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile "
-                                + "Safari/537.36 DSH-AdBlock/1.5.6");
+                                + "Safari/537.36 DSH-AdBlock/2.0.0");
                 c.setRequestProperty("Accept", "text/plain,*/*");
                 c.setRequestProperty("Accept-Encoding", "identity");
                 c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
