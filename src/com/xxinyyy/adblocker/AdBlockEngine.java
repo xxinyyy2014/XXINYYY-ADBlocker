@@ -522,8 +522,24 @@ class AdBlockEngine {
                 } else {
                     return "running";
                 }
-            } else if (!current.isEmpty()) {
+            } else if (!current.isEmpty() || TunnelVpnService.isActive()) {
                 return "running";
+            }
+        }
+        if ("vpn".equals(newMode)) {
+            // A failed root core can leave table-2022 routes / mihomo0
+            // behind even though nothing is "running"; that stale state
+            // then breaks the tunnel too. Clean our own root state
+            // before switching (no-op when root is unavailable).
+            try {
+                refreshRootAvailability();
+                if (rootAvailable) {
+                    RootShell.run(stopScript());
+                    running = false;
+                    rootIface = "";
+                    addRunLog("模式切换", "已清理 Root 模式残留路由/TUN", "成功");
+                }
+            } catch (Throwable ignored) {
             }
         }
         prefs.edit().putString("mode", newMode).apply();
@@ -769,6 +785,8 @@ class AdBlockEngine {
             byte[] buf = new byte[1 << 16];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            out.getFD().sync();
         }
     }
 
@@ -945,14 +963,77 @@ class AdBlockEngine {
         }
     }
 
-    private void ensureBinary() throws Exception {
-        if (!coreFile.exists() || coreFile.length() < 1000000) {
-            copyAsset(ASSET_BINARY, coreFile);
+    private long appVersionCode() {
+        try {
+            PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0);
+            if (android.os.Build.VERSION.SDK_INT >= 28) return info.getLongVersionCode();
+            return info.versionCode;
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    /** Uncompressed asset size, or -1 when the asset is stored compressed. */
+    private long assetLength(String asset) {
+        android.content.res.AssetFileDescriptor fd = null;
+        try {
+            fd = context.getAssets().openFd(asset);
+            return fd.getLength();
+        } catch (Throwable t) {
+            return -1L;
+        } finally {
+            if (fd != null) try { fd.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Extract the bundled root core whenever it may be stale. The old
+     * check (only when missing/tiny) meant app upgrades never replaced
+     * the extracted binary, so a fixed APK kept running the previous
+     * core from the files dir. Re-extract on size mismatch with the
+     * bundled asset OR on app versionCode change since last extraction
+     * (covers same-size rebuilds). Extraction is atomic (tmp + rename)
+     * so a killed process never leaves a truncated core behind.
+     */
+    private synchronized void ensureBinary() throws Exception {
+        long versionCode = appVersionCode();
+        long assetSize = assetLength(ASSET_BINARY);
+        long oldSize = coreFile.exists() ? coreFile.length() : 0L;
+        boolean stale = !coreFile.exists() || oldSize < 1000000
+                || (assetSize > 0 && assetSize != oldSize)
+                || prefs.getLong("core_extracted_version", -1L) != versionCode;
+        boolean extracted = false;
+        if (stale) {
+            File tmp = new File(files, "mihomo.bin.tmp");
+            copyAsset(ASSET_BINARY, tmp);
+            if (assetSize > 0 && tmp.length() != assetSize) {
+                tmp.delete();
+                throw new Exception("内核解压不完整: " + tmp.length() + "/" + assetSize);
+            }
+            tmp.setExecutable(true, false);
+            if (!tmp.renameTo(coreFile)) {
+                coreFile.delete();
+                if (!tmp.renameTo(coreFile)) {
+                    tmp.delete();
+                    throw new Exception("无法替换内核文件");
+                }
+            }
+            coreFile.setExecutable(true, false);
+            prefs.edit()
+                    .putLong("core_extracted_version", versionCode)
+                    .putLong("core_extracted_size", coreFile.length())
+                    .apply();
+            extracted = true;
+            addRunLog("内核更新", "已解压新版内核 " + oldSize + " -> "
+                    + coreFile.length() + " 字节 (versionCode " + versionCode + ")", "成功");
         }
         long size = coreFile.length();
+        // Force the runtime copy after a re-extract: a same-size rebuild
+        // would otherwise pass the size check and keep the old binary.
         String cmd = "D=" + RUNTIME + "; mkdir -p $D/bin $D/run; " +
-            "if [ ! -x $D/bin/mihomo ] || [ \"$(stat -c %s $D/bin/mihomo 2>/dev/null)\" != \"" + size + "\" ]; then " +
-            "cp '" + coreFile.getAbsolutePath() + "' $D/bin/mihomo && chmod 755 $D/bin/mihomo; fi; echo binary_ready";
+            "if [ " + (extracted ? "1" : "0") + " = 1 ] || [ ! -x $D/bin/mihomo ] || [ \"$(stat -c %s $D/bin/mihomo 2>/dev/null)\" != \"" + size + "\" ]; then " +
+            "cp '" + coreFile.getAbsolutePath() + "' $D/bin/mihomo.tmp && chmod 755 $D/bin/mihomo.tmp && mv $D/bin/mihomo.tmp $D/bin/mihomo; fi; echo binary_ready";
         String out = RootShell.run(cmd);
         if (!out.contains("binary_ready")) throw new Exception("无法安装内核: " + firstLine(out));
     }

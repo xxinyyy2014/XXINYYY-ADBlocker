@@ -273,7 +273,7 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 Toast.makeText(MainActivity.this,
-                                        done ? "日志已导出，可附到 GitHub issue" : "日志导出失败",
+                                        done ? "日志已导出" : "日志导出失败",
                                         Toast.LENGTH_LONG).show();
                             }
                         });
@@ -417,8 +417,11 @@ public class MainActivity extends Activity {
                         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                         intent.addCategory(Intent.CATEGORY_OPENABLE);
                         intent.setType("text/plain");
+                        String stamp = new java.text.SimpleDateFormat(
+                                "yyyyMMdd-HHmmss", java.util.Locale.CHINA)
+                                .format(new java.util.Date());
                         intent.putExtra(Intent.EXTRA_TITLE,
-                                "xxinyyy-adblocker-log.txt");
+                                "xxinyyy-adblocker-log-" + stamp + ".txt");
                         startActivityForResult(intent, REQUEST_EXPORT_LOGS);
                     } catch (Throwable ignored) {
                         Toast.makeText(MainActivity.this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
