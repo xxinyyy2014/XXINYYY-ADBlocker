@@ -539,6 +539,8 @@ main::-webkit-scrollbar { display: none; }
 }
 .modal-card h2 { font-size: 22px; font-weight: 700; letter-spacing: -.03em; }
 .modal-desc { margin: 9px 0 14px; color: var(--on-surface-variant); font-size: 12px; line-height: 1.6; }
+.update-notes { white-space: pre-wrap; max-height: 38vh; overflow-y: auto; }
+.update-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 14px; }
 .mode-option {
   width: 100%;
   display: flex;

@@ -30,8 +30,10 @@
     latest: '',
     releaseUrl: '',
     apkUrl: '',
+    notes: '',
     error: ''
   };
+  var updateModalOpen = false;
   var REPO_URL = 'https://github.com/xxinyyy2014/XXINYYY-ADBlocker';
   var RELEASES_URL = REPO_URL + '/releases/latest';
   var NOTICE_URL = REPO_URL + '/blob/main/NOTICE.md';
@@ -890,18 +892,70 @@
     } catch (e) {
       info = null;
     }
+    var isAuto = !!(info && info.auto);
     appUpdate.checking = false;
-    appUpdate.checked = true;
-    appUpdate.error = info && info.error ? String(info.error) : '';
-    appUpdate.available = !!(info && info.available);
-    appUpdate.current = info && info.current ? String(info.current) : '';
-    appUpdate.latest = info && info.latest ? String(info.latest) : '';
-    appUpdate.releaseUrl = info && info.releaseUrl ? String(info.releaseUrl) : '';
-    appUpdate.apkUrl = info && info.apkUrl ? String(info.apkUrl) : '';
+    if (info && info.available) {
+      appUpdate.available = true;
+      appUpdate.current = info.current ? String(info.current) : appUpdate.current;
+      appUpdate.latest = info.latest ? String(info.latest) : '';
+      appUpdate.releaseUrl = info.releaseUrl ? String(info.releaseUrl) : '';
+      appUpdate.apkUrl = info.apkUrl ? String(info.apkUrl) : '';
+      appUpdate.notes = info.notes ? String(info.notes) : '';
+      appUpdate.error = '';
+      appUpdate.checked = true;
+    } else if (!isAuto) {
+      // Manual check reports its outcome in About; the daily auto
+      // check stays completely silent unless an update exists.
+      appUpdate.checked = true;
+      appUpdate.error = info && info.error ? String(info.error) : '';
+      appUpdate.available = false;
+      appUpdate.current = info && info.current ? String(info.current) : '';
+      appUpdate.latest = info && info.latest ? String(info.latest) : '';
+      appUpdate.releaseUrl = info && info.releaseUrl ? String(info.releaseUrl) : '';
+      appUpdate.apkUrl = info && info.apkUrl ? String(info.apkUrl) : '';
+      appUpdate.notes = info && info.notes ? String(info.notes) : '';
+    }
     renderAbout();
+    if (isAuto && appUpdate.available) showUpdateModal();
+  };
+
+  function showUpdateModal() {
+    try {
+      var today = new Date().toDateString();
+      if (localStorage.getItem('updateDismissed') === appUpdate.latest + '|' + today) return;
+    } catch (e) {}
+    $('updateModalTitle').textContent = '发现新版本 v' + appUpdate.latest;
+    $('updateModalNotes').textContent = appUpdate.notes ||
+      ('当前版本 v' + (appUpdate.current || (state && state.version) || '') + '，建议更新到最新版本。');
+    updateModalOpen = true;
+    $('updateModal').hidden = false;
+  }
+
+  function dismissUpdateModal() {
+    updateModalOpen = false;
+    $('updateModal').hidden = true;
+    try {
+      localStorage.setItem('updateDismissed',
+        appUpdate.latest + '|' + new Date().toDateString());
+    } catch (e) {}
+  }
+
+  // Called by native code on the first manual app open of the day.
+  window.dshDailyUpdateCheck = function () {
+    if (appUpdate.checking) return;
+    try {
+      if (bridge && typeof bridge.checkAppUpdateAuto === 'function') {
+        appUpdate.checking = true;
+        bridge.checkAppUpdateAuto();
+      }
+    } catch (e) { appUpdate.checking = false; }
   };
 
   window.dshHandleBack = function () {
+    if (updateModalOpen) {
+      dismissUpdateModal();
+      return true;
+    }
     if (aboutOpen) {
       closeAbout();
       return true;
@@ -1047,6 +1101,16 @@
       try { bridge.openUrl(appUpdate.releaseUrl || RELEASES_URL); } catch (e) {}
     });
     $('storeLogsSwitch').addEventListener('click', toggleStoreLogs);
+    $('updateLater').addEventListener('click', dismissUpdateModal);
+    $('updateNow').addEventListener('click', function () {
+      dismissUpdateModal();
+      var url = appUpdate.apkUrl || appUpdate.releaseUrl || DIRECT_APK_URL;
+      try { bridge.openUrl(url); } catch (e) {}
+    });
+    $('updateNotesBtn').addEventListener('click', function () {
+      dismissUpdateModal();
+      try { bridge.openUrl(appUpdate.releaseUrl || RELEASES_URL); } catch (e) {}
+    });
     $('exportLogs').addEventListener('click', function () { try { bridge.exportLogs(); } catch (e) {} });
     applyTab();
     poll();

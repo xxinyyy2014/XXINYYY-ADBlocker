@@ -35,6 +35,8 @@ public class MainActivity extends Activity {
     private static final int REQUEST_VPN = 1001;
     private static final int REQUEST_EXPORT_LOGS = 1003;
     private WebView webView;
+    private boolean pageLoaded;
+    private boolean pendingDailyCheck;
     private AdBlockEngine engine;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -63,7 +65,15 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(true);
         s.setTextZoom(100);
         s.setMediaPlaybackRequiresUserGesture(false);
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                pageLoaded = true;
+                if (pendingDailyCheck) {
+                    pendingDailyCheck = false;
+                    runDailyUpdateCheck();
+                }
+            }
+        });
         webView.addJavascriptInterface(new Bridge(), "AndroidApp");
         setContentView(webView);
         webView.loadUrl("file:///android_asset/ui/index.html");
@@ -88,6 +98,7 @@ public class MainActivity extends Activity {
         // notification count immediately instead of waiting for the
         // next 1-minute tick.
         if (engine != null) engine.maybeRefreshKeepAliveNotification(true);
+        maybeDailyUpdateCheck();
         if (engine != null && engine.mode().isEmpty() && !engine.isRootAvailable()) {
             new Thread(new Runnable() {
                 @Override public void run() { engine.refreshRootAvailability(); }
@@ -111,6 +122,30 @@ public class MainActivity extends Activity {
                         if (!"true".equals(value)) finish();
                     }
                 });
+    }
+
+    // Daily auto update check: only when the user opens the app
+    // (onResume), at most once per calendar day. The attempt date is
+    // recorded up front so a failed check does not retry on every
+    // re-entry; manual check in About stays available anytime.
+    private void maybeDailyUpdateCheck() {
+        try {
+            android.content.SharedPreferences prefs =
+                    getSharedPreferences("adblock", MODE_PRIVATE);
+            String today = new java.text.SimpleDateFormat("yyyy-MM-dd",
+                    java.util.Locale.US).format(new java.util.Date());
+            if (today.equals(prefs.getString("daily_update_last_date", ""))) return;
+            prefs.edit().putString("daily_update_last_date", today).apply();
+            if (pageLoaded) runDailyUpdateCheck();
+            else pendingDailyCheck = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void runDailyUpdateCheck() {
+        if (webView == null) return;
+        webView.evaluateJavascript(
+                "window.dshDailyUpdateCheck && window.dshDailyUpdateCheck();", null);
     }
 
     private String initialBackgroundColor() {
@@ -451,12 +486,19 @@ public class MainActivity extends Activity {
             });
         }
         @JavascriptInterface public void checkAppUpdate() {
+            checkAppUpdateInternal(false);
+        }
+        @JavascriptInterface public void checkAppUpdateAuto() {
+            checkAppUpdateInternal(true);
+        }
+        private void checkAppUpdateInternal(final boolean auto) {
             new Thread(new Runnable() {
                 @Override public void run() {
                     final String current = currentVersionName();
                     JSONObject result = new JSONObject();
                     try {
                         result.put("current", current);
+                        result.put("auto", auto);
                         HttpURLConnection c = null;
                         try {
                             c = (HttpURLConnection) new URL(
@@ -496,6 +538,9 @@ public class MainActivity extends Activity {
                             result.put("releaseUrl", releaseUrl);
                             result.put("apkUrl", apkUrl);
                             result.put("available", !latest.isEmpty() && compareVersions(latest, current) > 0);
+                            String notes = release.optString("body", "");
+                            if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
+                            result.put("notes", notes);
                             result.put("error", "");
                         } finally {
                             if (c != null) c.disconnect();
